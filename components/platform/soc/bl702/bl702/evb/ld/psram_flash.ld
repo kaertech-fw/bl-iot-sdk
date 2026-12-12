@@ -35,6 +35,19 @@ SECTIONS
     *(.gnu.linkonce.t.*)
   } >flash
 
+  .bugkiller_command :
+  {
+    PROVIDE( __bugkiller_command_start = ADDR(.bugkiller_command) );
+    PROVIDE( __bugkiller_command_end = ADDR(.bugkiller_command) + SIZEOF(.bugkiller_command) );
+    KEEP (*(.static_bugkiller_command))
+  } > bugkill
+
+  .bugkiller  :
+  {
+    KEEP (*(.bugkiller_code))
+    KEEP (*bugkiller*.o(.rodata* .text* .data* .sdata* .sbss*))
+  } > bugkill
+
   .rodata :
   {
     *(.rdata)
@@ -77,21 +90,14 @@ SECTIONS
     *(.static_blogpri_code*)
     _bl_static_blogpri_code_end = .;
 
+    /* section information for components's version */
+    . = ALIGN(4);
+    _version_info_section_start = .;
+    KEEP(*(.version.*))
+    _version_info_section_end = .;
+
     *(.gnu.linkonce.r.*)
   } >flash
-
-  .bugkiller_command :
-  {
-    PROVIDE( __bugkiller_command_start = ADDR(.bugkiller_command) );
-    PROVIDE( __bugkiller_command_end = ADDR(.bugkiller_command) + SIZEOF(.bugkiller_command) );
-    KEEP (*(.static_bugkiller_command))
-  } > bugkill
-
-  .bugkiller  :
-  {
-    KEEP (*(.bugkiller_code))
-    KEEP (*bugkiller*.o(.rodata* .text* .data* .sdata* .sbss*))
-  } > bugkill
 
   .init_array :
   {
@@ -123,17 +129,16 @@ SECTIONS
 
     /* tcm code that should be retentive after hbn wakeup */
     *libbl702_std.a:bl702_romapi.o(.tcm_code.* .sclock_rlt_code.*)
-    *libbl702_std.a:bl702_glb.o(.tcm_code.* .sclock_rlt_code.*)
     *libbl702_std.a:bl702_aon.o(.tcm_code.* .sclock_rlt_code.*)
+    *libbl702_std.a:bl702_glb.o(.tcm_code.* .sclock_rlt_code.*)
+    *libbl702_std.a:bl702_hbn.o(.tcm_code.* .sclock_rlt_code.*)
     PROVIDE ( _hbn_restore_tcm_run_end = . );
 
     /* data that should be retentive after hbn wakeup */
     *liblmac154.a:*(.sdata.* .srodata.* .sbss.* .bss.* COMMON)
     *libbl702_std.a:*(.sdata.* .srodata.* .sbss.* .bss.* COMMON)
-    *libhosal.a:bl_adc.o(.sdata.* .srodata.* .sbss.* .bss.* COMMON)
     *libhosal.a:bl_gpio.o(.sdata.* .srodata.* .sbss.* .bss.* COMMON)
-    *libhosal.a:bl_sys.o(.sdata.* .srodata.* .sbss.* .bss.* COMMON)
-    *libhosal.a:bl_timer.o(.sdata.* .srodata.* .sbss.* .bss.* COMMON)
+    *libhosal.a:hosal_gpio.o(.sdata.* .srodata.* .sbss.* .bss.* COMMON)
     *libhosal.a:bl_uart.o(.sdata.* .srodata.* .sbss.* .bss.* COMMON)
     *libhosal.a:hosal_uart.o(.sdata.* .srodata.* .sbss.* .bss.* COMMON)
     PROVIDE ( _hbn_restore_data_run_end = . );
@@ -147,18 +152,12 @@ SECTIONS
   {
     *(.hbn_noinit)
     *(.retention_noinit)
-
-    /* PDS backup address */
-    . = ALIGN(4);
-    PROVIDE ( __ld_pds_bak_addr = . );
-    . = . + 116;
   } >hbnram
 
-  .rsvd (NOLOAD) :
+  .tcmdata (NOLOAD) :
   {
-    *(.rsvd_data)
-    *(.ble_rsvd_mem)
-  } >hbnram
+    *(.tcm_data)
+  } >tcm_ocram
 
   .tcmcode : ALIGN(4)
   {
@@ -243,7 +242,7 @@ SECTIONS
 
   .stack (NOLOAD) : ALIGN(8)
   {
-    PROVIDE ( _sp_base = . );
+    PROVIDE( _sp_base = . );
     . = . + __stack_size;
     PROVIDE( _sp_main = . );
     __freertos_irq_stack_top = .;
@@ -266,6 +265,7 @@ SECTIONS
   . = ALIGN(8);
   PROVIDE( _heap3_start = . );
   PROVIDE( _heap3_size = ORIGIN(psram) + LENGTH(psram) - _heap3_start );
+
 
   /* camera driver */
   PROVIDE( _ld_bl_driver_camera_start = _bl_driver_camera_start );
@@ -292,15 +292,17 @@ SECTIONS
   PROVIDE( _ld_ram_addr2 = ORIGIN(hbnram) );
   PROVIDE( _ld_ram_size3 = SIZEOF(.stack) );
   PROVIDE( _ld_ram_addr3 = ADDR(.stack) );
-
   PROVIDE( _ld_ram_sha_size = LENGTH(sha_ocram) );
   PROVIDE( _ld_ram_sha_addr = ORIGIN(sha_ocram) );
   PROVIDE( _ld_psram_size = LENGTH(psram) );
   PROVIDE( _ld_psram_addr = ORIGIN(psram) );
 
   /* BOOT2 parameter */
-  PROVIDE ( __boot2_pt_addr_src = BOOT2_PT_ADDR );
+  PROVIDE( __boot2_pt_addr_src = BOOT2_PT_ADDR );
 
   /* EM size */
-  PROVIDE(__LD_CONFIG_EM_SEL = __EM_SIZE);
+  PROVIDE( __LD_CONFIG_EM_SEL = __EM_SIZE );
+
+  /* BLE_CORE_REG size */
+  PROVIDE( __LD_BLE_CORE_REG_SIZE = __EM_SIZE ? 0xA4 : 0 );
 }

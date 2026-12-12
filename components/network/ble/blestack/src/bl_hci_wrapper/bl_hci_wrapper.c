@@ -11,11 +11,11 @@
 *****************************************************************************************/
 
 #include <string.h>
-#include <log.h>
+#include <bt_log.h>
 #include "hci_host.h"
 #include "bl_hci_wrapper.h"
 #include "hci_driver.h"
-#include <sys/errno.h>
+#include <bt_errno.h>
 #include "byteorder.h"
 #include "hci_onchip.h"
 
@@ -170,10 +170,17 @@ void bl_packet_to_host(uint8_t pkt_type, uint16_t src_id, uint8_t *param, uint8_
         }
         case BT_HCI_EVT:
         {
+            /*
+            Notice: If BFLB_BLE_NOT_ALLOCATE_RX_NETBUF_FOR_NUM_OF_COMPLETED_PKTS_EVT is enabled,
+            directly handle BT_HCI_EVT_NUM_COMPLETED_PACKETS in bl_onchiphci_rx_packet_handler instead of bt_recv_prio.
+            */
+            #if !defined (BFLB_BLE_NOT_ALLOCATE_RX_NETBUF_FOR_NUM_OF_COMPLETED_PKTS_EVT)
             if(src_id != BT_HCI_EVT_NUM_COMPLETED_PACKETS)
+            #endif
             {
                 prio = false;
             }
+
             bt_buf_set_type(buf, BT_BUF_EVT);
             tlt_len = BT_HCI_EVT_LE_PARAM_OFFSET + param_len;
             *buf_data++ = src_id;
@@ -226,6 +233,7 @@ void bl_trigger_queued_msg()
 {
     struct net_buf *buf= NULL;
     struct rx_msg_struct *msg = NULL;
+    uint8_t *param = NULL;
 
     do
     {
@@ -256,14 +264,16 @@ void bl_trigger_queued_msg()
 
         bl_packet_to_host(msg->pkt_type, msg->src_id, msg->param, msg->param_len, buf);
 
-        irq_unlock(lock);
+        param = msg->param;
 
-        if(msg->param)
-        {
-            k_free(msg->param);
-        }
         memset(msg, 0, sizeof(struct rx_msg_struct));
 
+        irq_unlock(lock);
+
+        if(param)
+        {
+            k_free(param);
+        }
     }
     while(buf);
 
@@ -298,16 +308,26 @@ static void bl_onchiphci_rx_packet_handler(uint8_t pkt_type, uint16_t src_id, ui
     #endif /*(CONFIG_BT_OBSERVER || CONFIG_BT_CENTRAL || CONFIG_BT_ALLROLES)*/
     else
     {
-        if(pkt_type != BT_HCI_ACL_DATA){
-            /* Using the reserved buf (CONFIG_BT_RX_BUF_RSV_COUNT) firstly. */
-            buf = bt_buf_get_rx(BT_BUF_ACL_IN, K_NO_WAIT);
-            if(buf){
-                bl_packet_to_host(pkt_type, src_id, param, param_len, buf);
-                return;
+        #if defined(BFLB_BLE_NOT_ALLOCATE_RX_NETBUF_FOR_NUM_OF_COMPLETED_PKTS_EVT)
+        if(pkt_type == BT_HCI_EVT && src_id == BT_HCI_EVT_NUM_COMPLETED_PACKETS){
+            BT_ASSERT(param);
+            extern void hci_num_completed_packets(struct bt_hci_evt_num_completed_packets *evt);
+            hci_num_completed_packets((struct bt_hci_evt_num_completed_packets *)param);
+            return;
+        }else
+        #endif
+        {
+            if(pkt_type != BT_HCI_ACL_DATA){
+                /* Using the reserved buf (CONFIG_BT_RX_BUF_RSV_COUNT) firstly. */
+                buf = bt_buf_get_rx(BT_BUF_ACL_IN, K_NO_WAIT);
+                if(buf){
+                    bl_packet_to_host(pkt_type, src_id, param, param_len, buf);
+                    return;
+                }
             }
-        }
 
-        rx_msg = bl_find_valid_data_msg();
+            rx_msg = bl_find_valid_data_msg();
+        }
     }
 
     BT_ASSERT(rx_msg);

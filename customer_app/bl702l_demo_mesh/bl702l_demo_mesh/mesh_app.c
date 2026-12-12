@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2016-2023 Bouffalolab.
+ * Copyright (c) 2016-2025 Bouffalolab.
  *
  * This file is part of
  *     *** Bouffalolab Software Dev Kit ***
@@ -35,7 +35,7 @@
 #include "cli.h"
 #include "mesh_cli_cmds.h"
 #include "include/mesh.h"
-#include "errno.h"
+#include "bt_errno.h"
 
 #include "mesh.h"
 #include "access.h"
@@ -46,13 +46,15 @@
 #include "adv.h"
 #include "beacon.h"
 #include "hci_core.h"
-#include "log.h"
+#include "bt_log.h"
+#if defined(CONFIG_BT_MESH_MODEL)
 #include "bfl_ble_mesh_generic_model_api.h"
 #include "bfl_ble_mesh_lighting_model_api.h"
 #include "bfl_ble_mesh_local_data_operation_api.h"
 #include "bfl_ble_mesh_networking_api.h"
 #include "bfl_ble_mesh_time_scene_model_api.h"
 #include "model_opcode.h"
+#endif /* CONFIG_BT_MESH_MODEL */
 #if defined(CONFIG_BT_SETTINGS)
 #include "easyflash.h"
 #include "settings.h"
@@ -61,6 +63,17 @@
 #endif
 #include <../../blestack/src/include/bluetooth/crypto.h>
 #include "hal_gpio.h"
+#if defined(CONFIG_BT_MESH_OTA_TARGET)
+#include "mesh_ota.h"
+#endif
+#include "pds_app.h"
+#if defined(CONFIG_BLE_MESH_CERT_BASED_PROV)
+#include "mbedtls/pk.h"
+#include "mbedtls/x509_crt.h"
+#include "mbedtls/error.h"
+#include "btble_lib_api.h"
+#endif
+
 
 #define CUR_FAULTS_MAX 4
 
@@ -70,6 +83,54 @@ u8_t dev_uuid[16] = {
 u8_t auth_value[16] = {
     0x78,0x8A,0xE3,0xEE,0x0F,0x2A,0x7E,0xFA,0xD3,0x67,0x35,0x81,0x41,0xFE,0x1B,0x06
 };
+
+#if defined(CONFIG_BLE_MESH_CERT_BASED_PROV)
+static const uint8_t dev_cer[] = {
+    0x30,0x82,0x02,0xab,0x30,0x82,0x02,0x51,0xa0,0x03,0x02,0x01,0x02,0x02,0x14,0x72,
+    0xdc,0x37,0xe3,0xf2,0xfd,0x93,0xba,0x89,0xfc,0x51,0xba,0x2d,0xc8,0xa1,0xe5,0x5c,
+    0x2c,0xf2,0x43,0x30,0x0a,0x06,0x08,0x2a,0x86,0x48,0xce,0x3d,0x04,0x03,0x02,0x30,
+    0x45,0x31,0x0b,0x30,0x09,0x06,0x03,0x55,0x04,0x06,0x13,0x02,0x41,0x55,0x31,0x13,
+    0x30,0x11,0x06,0x03,0x55,0x04,0x08,0x0c,0x0a,0x53,0x6f,0x6d,0x65,0x2d,0x53,0x74,
+    0x61,0x74,0x65,0x31,0x21,0x30,0x1f,0x06,0x03,0x55,0x04,0x0a,0x0c,0x18,0x49,0x6e,
+    0x74,0x65,0x72,0x6e,0x65,0x74,0x20,0x57,0x69,0x64,0x67,0x69,0x74,0x73,0x20,0x50,
+    0x74,0x79,0x20,0x4c,0x74,0x64,0x30,0x1e,0x17,0x0d,0x32,0x34,0x30,0x36,0x31,0x32,
+    0x30,0x36,0x30,0x36,0x32,0x35,0x5a,0x17,0x0d,0x32,0x34,0x30,0x37,0x31,0x32,0x30,
+    0x36,0x30,0x36,0x32,0x35,0x5a,0x30,0x81,0x90,0x31,0x0b,0x30,0x09,0x06,0x03,0x55,
+    0x04,0x06,0x13,0x02,0x43,0x4e,0x31,0x10,0x30,0x0e,0x06,0x03,0x55,0x04,0x08,0x0c,
+    0x07,0x42,0x65,0x69,0x6a,0x69,0x6e,0x67,0x31,0x10,0x30,0x0e,0x06,0x03,0x55,0x04,
+    0x07,0x0c,0x07,0x42,0x65,0x69,0x6a,0x69,0x6e,0x67,0x31,0x0c,0x30,0x0a,0x06,0x03,
+    0x55,0x04,0x0a,0x0c,0x03,0x62,0x66,0x6c,0x31,0x0c,0x30,0x0a,0x06,0x03,0x55,0x04,
+    0x0b,0x0c,0x03,0x62,0x66,0x6c,0x31,0x41,0x30,0x3f,0x06,0x03,0x55,0x04,0x03,0x0c,
+    0x38,0x30,0x37,0x61,0x66,0x30,0x30,0x30,0x30,0x2d,0x31,0x31,0x31,0x31,0x2d,0x32,
+    0x32,0x32,0x32,0x2d,0x33,0x33,0x33,0x33,0x2d,0x31,0x38,0x62,0x39,0x30,0x35,0x64,
+    0x65,0x38,0x61,0x61,0x33,0x20,0x42,0x43,0x49,0x44,0x3a,0x30,0x41,0x33,0x38,0x20,
+    0x42,0x50,0x49,0x44,0x3a,0x30,0x30,0x30,0x31,0x30,0x59,0x30,0x13,0x06,0x07,0x2a,
+    0x86,0x48,0xce,0x3d,0x02,0x01,0x06,0x08,0x2a,0x86,0x48,0xce,0x3d,0x03,0x01,0x07,
+    0x03,0x42,0x00,0x04,0x2a,0x78,0xe9,0x5b,0x32,0x91,0xf2,0x5d,0x02,0x69,0x3b,0x57,
+    0x08,0x2d,0xe0,0x73,0xf3,0x6d,0xcb,0x5e,0xb5,0x95,0xde,0xcc,0xf1,0x19,0xf1,0xe4,
+    0x14,0x31,0x16,0x6f,0x02,0x63,0x73,0xde,0x33,0x0d,0xa1,0x23,0x92,0x6c,0x04,0x07,
+    0x7f,0x79,0xc9,0x7a,0x1f,0x6d,0xd0,0x92,0x3a,0x42,0xff,0xf9,0xc7,0x9c,0xb4,0x78,
+    0x8b,0xbe,0xa2,0xf8,0xa3,0x81,0xd2,0x30,0x81,0xcf,0x30,0x09,0x06,0x03,0x55,0x1d,
+    0x13,0x04,0x02,0x30,0x00,0x30,0x1d,0x06,0x03,0x55,0x1d,0x0e,0x04,0x16,0x04,0x14,
+    0x24,0x25,0xe7,0xdc,0xcf,0xd9,0xff,0xc3,0x82,0x38,0xc3,0xba,0x6f,0x8d,0x1d,0x6a,
+    0x0a,0x58,0xb2,0xbc,0x30,0x81,0x80,0x06,0x03,0x55,0x1d,0x23,0x04,0x79,0x30,0x77,
+    0x80,0x14,0xdb,0x2b,0x03,0x5c,0x86,0xa1,0x70,0x76,0xc1,0x15,0x31,0x09,0x13,0xe8,
+    0xcc,0x5a,0x20,0x09,0xf2,0xc8,0xa1,0x49,0xa4,0x47,0x30,0x45,0x31,0x0b,0x30,0x09,
+    0x06,0x03,0x55,0x04,0x06,0x13,0x02,0x41,0x55,0x31,0x13,0x30,0x11,0x06,0x03,0x55,
+    0x04,0x08,0x0c,0x0a,0x53,0x6f,0x6d,0x65,0x2d,0x53,0x74,0x61,0x74,0x65,0x31,0x21,
+    0x30,0x1f,0x06,0x03,0x55,0x04,0x0a,0x0c,0x18,0x49,0x6e,0x74,0x65,0x72,0x6e,0x65,
+    0x74,0x20,0x57,0x69,0x64,0x67,0x69,0x74,0x73,0x20,0x50,0x74,0x79,0x20,0x4c,0x74,
+    0x64,0x82,0x14,0x71,0xcf,0x62,0x3f,0x7d,0x9d,0x59,0xe7,0x70,0xab,0x78,0x84,0x86,
+    0xd3,0x83,0x6e,0xd7,0x35,0x19,0x2d,0x30,0x13,0x06,0x03,0x55,0x1d,0x20,0x01,0x01,
+    0xff,0x04,0x09,0x30,0x07,0x30,0x05,0x06,0x03,0x2a,0x03,0x04,0x30,0x0b,0x06,0x03,
+    0x55,0x1d,0x0f,0x04,0x04,0x03,0x02,0x03,0x08,0x30,0x0a,0x06,0x08,0x2a,0x86,0x48,
+    0xce,0x3d,0x04,0x03,0x02,0x03,0x48,0x00,0x30,0x45,0x02,0x21,0x00,0xee,0x62,0xfc,
+    0xfa,0x0f,0x49,0x13,0x8b,0x76,0xe5,0xbc,0x84,0xae,0xb0,0x08,0x02,0x0a,0x04,0x55,
+    0x2f,0x20,0xa9,0x4c,0x90,0x1e,0xb6,0xd5,0x9f,0x12,0x50,0xfa,0x31,0x02,0x20,0x4f,
+    0xe4,0x69,0x89,0xd9,0xdf,0x0d,0xe7,0x51,0x3a,0x9f,0xdc,0x85,0x96,0x05,0xe2,0x0a,
+    0x5c,0x83,0x34,0xef,0x41,0x17,0x2a,0xe8,0xd2,0x21,0xa7,0xde,0x7f,0x79,0xfd,0x0a, 
+};
+#endif
 
 static u8_t cur_faults[CUR_FAULTS_MAX];
 static u8_t reg_faults[CUR_FAULTS_MAX * 2];
@@ -179,10 +240,108 @@ static int prov_mod_sub_add_cb(struct bt_mesh_model *model,
     return err;
 }
 #endif /* CONFIG_BT_MESH_APPKEY_ADD_CB */
+#if defined(CONFIG_BLE_MESH_CERT_BASED_PROV)
+static int node_cert_based_prov_set_private_key(void)
+{
+    mbedtls_pk_context pk;
+    mbedtls_pk_init(&pk);
+
+    const char *key_str = 
+        "-----BEGIN EC PARAMETERS-----\n"
+        "BggqhkjOPQMBBw==\n"
+        "-----END EC PARAMETERS-----\n"
+        "-----BEGIN EC PRIVATE KEY-----\n"
+        "MHcCAQEEIORbh/jSMdqJ4+j8KS6tsXvBvxlw84hf1mqaX+mKgJghoAoGCCqGSM49\n"
+        "AwEHoUQDQgAEKnjpWzKR8l0CaTtXCC3gc/Nty161ld7M8Rnx5BQxFm8CY3PeMw2h\n"
+        "I5JsBAd/ecl6H23QkjpC//nHnLR4i76i+A==\n"
+        "-----END EC PRIVATE KEY-----\n";
+
+    int ret = mbedtls_pk_parse_key(&pk, (const unsigned char *)key_str, strlen(key_str) + 1, NULL, 0);
+    if (ret != 0) {
+        char error_buf[100];
+        mbedtls_strerror(ret, error_buf, sizeof(error_buf));
+        printf("Failed to parse private key. Error code: %d\n", ret);
+        printf("Error message: %s\n", error_buf);
+        return -1;
+    }
+
+    // 打印私钥类型和长度
+    printf("\nPrivate key information:\n");
+    printf("Type: %s\n", mbedtls_pk_get_name(&pk));
+    printf("Bit length: %d\n", mbedtls_pk_get_bitlen(&pk));
+    mbedtls_ecp_keypair *ecp = mbedtls_pk_ec(pk);
+    if (ecp == NULL) {
+        printf("Failed to get ECC private key data.\n");
+        mbedtls_pk_free(&pk);
+        return -1;
+    }
+    
+    uint8_t* private_key_data = malloc(32);  // ECC 公钥的字节长度通常为 64 字节
+    mbedtls_mpi_write_binary_le(&ecp->d, private_key_data, 32);
+    printf("\nPrivate key binary data:\n");
+    for (size_t i = 0; i < 32; i++) {
+        printf("%02x:", private_key_data[i]);
+    }
+    printf("\n");
+    mbedtls_pk_free(&pk);
+
+    btblecontroller_set_private_key(private_key_data);
+    return 0;
+}
+
+static int node_cert_based_prov_init_cb(void)
+{
+    BT_WARN("");
+
+    return 0;
+}
+
+int node_cert_based_prov_deinit_cb(void)
+{
+    BT_WARN("");
+    // if deleted private key, you should do reboot when do reprovisioning.
+    //btblecontroller_del_private_key();
+    return 0;
+}
+
+static int prov_record_req_cb(struct net_buf_simple *buf, uint16_t record_id, uint16_t offset, uint16_t max_size)
+{
+    BT_WARN("");
+    if(record_id == PROC_RECORDS_DEVICE_CERTIFICATE){
+        int len = max_size;
+        net_buf_simple_add_be16(buf, sizeof(dev_cer));
+        if(offset >= sizeof(dev_cer)){
+            return 2;
+        }
+        if(offset + len >= sizeof(dev_cer)){
+            len = sizeof(dev_cer) - offset;
+        }
+        net_buf_simple_add_mem(buf, &dev_cer[offset], len);
+    }
+    else{
+        return 1;
+    }
+    return 0;
+}
+
+static int prov_records_get_cb(struct net_buf_simple *buf)
+{
+    BT_WARN("");
+    
+    net_buf_simple_add_be16(buf, PROC_RECORDS_DEVICE_CERTIFICATE);
+
+    return 0;
+}
+#endif /* CONFIG_BLE_MESH_CERT_BASED_PROV */
 
 static struct bt_mesh_prov prov = {
     .uuid = dev_uuid,
+    #if defined(CONFIG_BLE_MESH_CERT_BASED_PROV)
+    .oob_info = BT_MESH_PROV_CERT_BASED | BT_MESH_PROV_RECORDS | 0xF87F,
+    .oob_pub_key = PUB_KEY_OOB,
+    #else
     .oob_info = 0,
+    #endif
     .link_open = link_open,
     .link_close = link_close,
     .complete = prov_complete,
@@ -206,6 +365,12 @@ static struct bt_mesh_prov prov = {
 #ifdef CONFIG_BT_MESH_MOD_SUB_ADD_CB
     .mod_sub_add_cb = prov_mod_sub_add_cb,
 #endif /* CONFIG_BT_MESH_APPKEY_ADD_CB */
+#if defined(CONFIG_BLE_MESH_CERT_BASED_PROV)
+	.node_cert_based_prov_init_cb = node_cert_based_prov_init_cb,
+	.node_cert_based_prov_deinit_cb = node_cert_based_prov_deinit_cb,
+	.prov_record_req_cb = prov_record_req_cb,
+	.prov_records_get_cb = prov_records_get_cb,
+#endif /* CONFIG_BLE_MESH_CERT_BASED_PROV */
 };
 
 static const struct bt_mesh_health_srv_cb health_srv_cb = {
@@ -248,6 +413,7 @@ static struct bt_mesh_cfg_srv cfg_srv = {
 static struct bt_mesh_cfg_cli cfg_cli = {
 };
 
+#if defined(CONFIG_BT_MESH_MODEL)
 BFL_BLE_MESH_MODEL_PUB_DEFINE(onoff_pub, 2 + 3, ROLE_NODE);
 static bfl_ble_mesh_gen_onoff_srv_t onoff_server = {
     .rsp_ctrl.get_auto_rsp = BFL_BLE_MESH_SERVER_AUTO_RSP,
@@ -360,11 +526,20 @@ bfl_ble_mesh_scheduler_setup_srv_t scheduler_setup_server={
     .rsp_ctrl.set_auto_rsp = BFL_BLE_MESH_SERVER_AUTO_RSP,
     .state = &scheduler_state,
 };
+#endif /* CONFIG_BT_MESH_MODEL */
+
+#if defined(CONFIG_BT_MESH_OTA_TARGET)
+extern struct bt_mesh_dfu_srv dfu_srv;
+#endif
 
 static struct bt_mesh_model sig_models[] = {
     BT_MESH_MODEL_CFG_SRV(&cfg_srv),
     BT_MESH_MODEL_CFG_CLI(&cfg_cli),
     BT_MESH_MODEL_HEALTH_SRV(&health_srv, &health_pub),
+#if defined(CONFIG_BT_MESH_OTA_TARGET)
+    BT_MESH_MODEL_DFU_SRV(&dfu_srv),
+#endif
+#if defined(CONFIG_BT_MESH_MODEL)
     BFL_BLE_MESH_MODEL_GEN_ONOFF_SRV(&onoff_pub, &onoff_server),
     BFL_BLE_MESH_MODEL_GEN_ONOFF_CLI(&onoff_cli_pub, &onoff_client),
     BFL_BLE_MESH_MODEL_GEN_LEVEL_SRV(&level_pub, &level_server),
@@ -378,12 +553,7 @@ static struct bt_mesh_model sig_models[] = {
     BFL_BLE_MESH_MODEL_SCENE_SETUP_SRV(&scene_pub,&scene_setup_server),
     BFL_BLE_MESH_MODEL_SCHEDULER_SRV(&scheduler_pub,&scheduler_server),
     BFL_BLE_MESH_MODEL_SCHEDULER_SETUP_SRV(&scheduler_pub,&scheduler_setup_server),
-
-};
-
-static struct bt_mesh_model sig_models1[] = {
-    BFL_BLE_MESH_MODEL_GEN_LEVEL_SRV(&level1_pub, &level1_server),
-    BFL_BLE_MESH_MODEL_LIGHT_CTL_TEMP_SRV(&ctl_pub, &ctl_temp_server),
+#endif /* CONFIG_BT_MESH_MODEL */
 };
 
 struct vendor_data_t{
@@ -448,15 +618,14 @@ static struct bt_mesh_model vendor_models[] = {
     BT_MESH_MODEL_VND(BL_COMP_ID, BT_MESH_VND_MODEL_ID_DATA_CLI,
         vendor_data_op_cli, NULL, &vendor_data_cli),
 };
-static struct bt_mesh_model vendor_models1[0];
 
 static struct bt_mesh_elem elements[] = {
     BT_MESH_ELEM(0, sig_models, vendor_models),
-    BT_MESH_ELEM(1, sig_models1, vendor_models1),
 };
 
 static const struct bt_mesh_comp comp = {
     .cid = BL_COMP_ID,
+    .pid = BL_PRODUCT_ID,
     .elem = elements,
     .elem_count = ARRAY_SIZE(elements),
 };
@@ -513,12 +682,6 @@ static void prov_complete(u16_t net_idx, u16_t addr)
 static void prov_reset(void)
 {
     BT_WARN("The local node has been reset and needs reprovisioning");
-    if (!bt_mesh_is_provisioned()) 
-    {
-		BT_WARN("blemesh not init\n");
-		return;
-	}
-	bt_mesh_reset();
 }
 
 #if defined(CONFIG_BT_MESH_MODEL)
@@ -655,6 +818,23 @@ static void blemeshcli_reset(char *pcWriteBuffer,
     BT_WARN("Local node reset complete");
 }
 
+static void blemesh_start_prov(char *pcWriteBuffer,
+                int xWriteBufferLen, int argc, char **argv)
+{
+    int err = bt_mesh_prov_enable(BT_MESH_PROV_GATT_ADV);
+    if (err) {
+        BT_WARN("Failed to enable PB-ADV/GATT (err %d)", err);
+    } else {
+        BT_WARN("PB-ADV/GATT enabled");
+    }
+}
+
+static void cmd_start_pds(char *buf, int len, int argc, char **argv)
+{
+    BT_WARN("Suspend %d", bt_mesh_suspend());
+    btble_pds_enable(1);  
+}
+
 static int input(bt_mesh_input_action_t act, u8_t size)
 {
     switch (act) {
@@ -762,6 +942,7 @@ static void attn_off(struct bt_mesh_model *model)
     BT_WARN("Attention timer off");
 }
 
+#if defined(CONFIG_BT_MESH_MODEL)
 static void model_gen_cb(uint8_t value)
 {
     value?hal_gpio_led_on():hal_gpio_led_off();
@@ -1089,6 +1270,7 @@ static void example_ble_mesh_time_scene_server_cb(
     }
 
 }
+#endif /* CONFIG_BT_MESH_MODEL */
 static void unprov_stop_work_timeout_ck(struct k_work *work)
 {
     BT_WARN("%d", bt_mesh_is_provisioned());
@@ -1104,6 +1286,7 @@ int mesh_app_init(void)
     static struct k_delayed_work unprov_stop_work;
     int err;
     bt_mesh_prov_bearer_t bearer = BT_MESH_PROV_GATT_ADV;
+    #if defined(CONFIG_BT_MESH_MODEL)
     #if defined(CONFIG_BT_SETTINGS)
     bt_settings_get_bin(NV_LOCAL_ID_SCENE, (uint8_t*)&scene_register, sizeof(scene_register), NULL);
     #endif
@@ -1112,9 +1295,15 @@ int mesh_app_init(void)
 
     bfl_ble_mesh_register_lighting_server_callback(example_ble_mesh_lighting_server_cb);
     bfl_ble_mesh_register_time_scene_server_callback(example_ble_mesh_time_scene_server_cb);
+    #endif /* CONFIG_BT_MESH_MODEL */
     /* For test */
     bt_addr_le_t adv_addr;
     bt_get_local_public_address(&adv_addr);
+
+#if defined(CONFIG_BLE_MESH_CERT_BASED_PROV)
+    u8_t uuid[16] = {0x07,0xaf,0x00,0x00,0x11,0x11,0x22,0x22,0x33,0x33,0x18,0xb9,0x05,0xde,0x8a,0xa3};
+    node_cert_based_prov_set_private_key();
+#else
     u8_t uuid[16] = {0x07,0xaf,0x00,0x00,0x11,0x11,0x22,0x22,0x33,0x33,
                             adv_addr.a.val[5],
                             adv_addr.a.val[4],
@@ -1122,8 +1311,10 @@ int mesh_app_init(void)
                             adv_addr.a.val[2],
                             adv_addr.a.val[1],
                             adv_addr.a.val[0]};
+#endif /* CONFIG_BLE_MESH_CERT_BASED_PROV */
     memcpy(dev_uuid, uuid, 16);
-    
+    BT_WARN("UUID:%s", bt_hex(uuid, 16));
+
     err = bt_mesh_init(&prov, &comp);
     if(err){
         BT_WARN("Failed to init mesh");
@@ -1135,6 +1326,10 @@ int mesh_app_init(void)
         mesh_commit();
     }
 
+    #if defined(CONFIG_BT_MESH_OTA_TARGET)
+    mesh_ota_target_init();
+    #endif
+    
     if (bt_mesh_is_provisioned()) {
         BT_WARN("Mesh network restored from flash");
     } else {
@@ -1158,8 +1353,12 @@ const struct cli_command btMeshCmdSet[] STATIC_CLI_CMD_ATTRIBUTE = {
 const struct cli_command btMeshCmdSet[] = {
 #endif
     {"blemesh_reset", "", blemeshcli_reset},
+    {"blemesh_start_prov", "", blemesh_start_prov},
+    {"pds_start", "enable pds", cmd_start_pds},
+    #if defined(CONFIG_BT_MESH_MODEL)
     {"blemesh_gen_oo_cli", "", blemeshcli_gen_oo_cli},
     {"blemesh_vendor_cli", "", blemeshcli_vendor_cli},
+    #endif /* CONFIG_BT_MESH_MODEL */
 #if defined(BL70X)
     {NULL, NULL, "No handler / Invalid command", NULL}
 #endif

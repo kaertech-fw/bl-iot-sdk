@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2016-2023 Bouffalolab.
+ * Copyright (c) 2016-2025 Bouffalolab.
  *
  * This file is part of
  *     *** Bouffalolab Software Dev Kit ***
@@ -32,13 +32,17 @@
 #include "bl_boot2.h"
 #include "bl_flash.h"
 #include "bl_sec_sha.h"
+#include "bl_timer.h"
 #include "softcrc.h"
+
+
+#define HAL_OTA_BUFFER_SIZE             256  // flash page: 256
 
 
 static PtTable_Stuff_Config *ota_pt = NULL;
 static uint32_t ota_pt_len = 0;
 static uint8_t *ota_buffer = NULL;
-static uint32_t ota_buffer_size = 0;
+static uint32_t ota_cached_size = 0;
 static uint32_t ota_write_size = 0;
 static uint8_t ota_entry_index = 0;
 static uint32_t ota_entry_addr = 0;
@@ -91,6 +95,18 @@ static void PtTable_Update(PtTable_Stuff_Config *ptStuff, uint32_t ptTableAge, u
     *(uint32_t *)((uint32_t)ptEntries + ptEntriesLen) = BFLB_Soft_CRC32((uint8_t *)ptEntries, ptEntriesLen);
 }
 
+static void Flash_Write(uint8_t *data, uint32_t len)
+{
+    if(ota_write_size % 4096 == 0){
+        bl_flash_erase(ota_entry_addr + ota_write_size, 1);
+        printf("[OTA] flash erase: 0x%04lx, %d\r\n", ota_write_size, 4096);
+    }
+    
+    bl_flash_write(ota_entry_addr + ota_write_size, data, len);
+    printf("[OTA] flash write: 0x%04lx, %lu\r\n", ota_write_size, len);
+    ota_write_size += len;
+}
+
 
 int hal_ota_start(uint8_t *pt, uint32_t len)
 {
@@ -116,10 +132,12 @@ int hal_ota_start(uint8_t *pt, uint32_t len)
     }
     
     if(!ota_buffer){
-        ota_buffer = malloc(4096);
+        ota_buffer = malloc(HAL_OTA_BUFFER_SIZE);
     }
     
-    ota_buffer_size = 0;
+    printf("[OTA] buffer: %p, size: %d\r\n", ota_buffer, HAL_OTA_BUFFER_SIZE);
+    
+    ota_cached_size = 0;
     ota_write_size = 0;
     
     hal_boot2_partition_addr("FW", &addr[0], &addr[1], &size[0], &size[1], &active_index);
@@ -146,43 +164,48 @@ int hal_ota_update(uint8_t *data, uint32_t len)
         return -1;
     }
     
-    if(ota_write_size + ota_buffer_size + len > ota_entry_size){
+    if(ota_write_size + ota_cached_size + len > ota_entry_size){
         printf("[OTA] fw overflow\r\n");
         return -2;
     }
     
-    if(ota_buffer_size != 0){
-        if(len < 4096 - ota_buffer_size){
-            memcpy(ota_buffer + ota_buffer_size, data, len);
-            ota_buffer_size += len;
-            return 0;
+#if HAL_OTA_POLICY == HAL_OTA_FLASH_WRITE_ON_UPDATE
+    while(len != 0){
+        uint32_t size = (len > 4096 - ota_write_size % 4096) ? (4096 - ota_write_size % 4096) : len;
+        
+        Flash_Write(data, size);
+        data += size;
+        len -= size;
+    }
+#endif
+    
+#if HAL_OTA_POLICY == HAL_OTA_FLASH_WRITE_BY_PAGE
+    // do not need to write flash
+    if(ota_cached_size + len < HAL_OTA_BUFFER_SIZE){
+        memcpy(ota_buffer + ota_cached_size, data, len);
+        ota_cached_size += len;
+        return 0;
+    }
+    
+    // need to write flash
+    while(len != 0){
+        if(ota_cached_size != 0){
+            memcpy(ota_buffer + ota_cached_size, data, HAL_OTA_BUFFER_SIZE - ota_cached_size);
+            Flash_Write(ota_buffer, HAL_OTA_BUFFER_SIZE);
+            data += HAL_OTA_BUFFER_SIZE - ota_cached_size;
+            len -= HAL_OTA_BUFFER_SIZE - ota_cached_size;
+            ota_cached_size = 0;
+        }else if(len >= HAL_OTA_BUFFER_SIZE){
+            Flash_Write(data, HAL_OTA_BUFFER_SIZE);
+            data += HAL_OTA_BUFFER_SIZE;
+            len -= HAL_OTA_BUFFER_SIZE;
         }else{
-            memcpy(ota_buffer + ota_buffer_size, data, 4096 - ota_buffer_size);
-            data += 4096 - ota_buffer_size;
-            len -= 4096 - ota_buffer_size;
-            ota_buffer_size = 0;
-            
-            bl_flash_erase(ota_entry_addr + ota_write_size, 1);
-            bl_flash_write(ota_entry_addr + ota_write_size, ota_buffer, 4096);
-            printf("[OTA] flash write: 0x%04lx, %lu\r\n", ota_write_size, 4096UL);
-            ota_write_size += 4096;
+            memcpy(ota_buffer, data, len);
+            ota_cached_size = len;
+            len = 0;
         }
     }
-    
-    while(len >= 4096){
-        bl_flash_erase(ota_entry_addr + ota_write_size, 1);
-        bl_flash_write(ota_entry_addr + ota_write_size, data, 4096);
-        printf("[OTA] flash write: 0x%04lx, %lu\r\n", ota_write_size, 4096UL);
-        ota_write_size += 4096;
-        
-        data += 4096;
-        len -= 4096;
-    }
-    
-    if(len != 0){
-        memcpy(ota_buffer, data, len);
-        ota_buffer_size = len;
-    }
+#endif
     
     return 0;
 }
@@ -195,12 +218,11 @@ int hal_ota_finish(void)
     uint32_t size;
     int ret = 0;
     
-    if(ota_buffer_size != 0){
-        bl_flash_erase(ota_entry_addr + ota_write_size, 1);
-        bl_flash_write(ota_entry_addr + ota_write_size, ota_buffer, ota_buffer_size);
-        printf("[OTA] flash write: 0x%04lx, %lu\r\n", ota_write_size, ota_buffer_size);
-        ota_write_size += ota_buffer_size;
+#if HAL_OTA_POLICY == HAL_OTA_FLASH_WRITE_BY_PAGE
+    if(ota_cached_size != 0){
+        Flash_Write(ota_buffer, ota_cached_size);
     }
+#endif
     
     if(ota_write_size <= 32){
         printf("[OTA] fw too small %lu\r\n", ota_write_size);
@@ -213,11 +235,11 @@ int hal_ota_finish(void)
     addr = ota_entry_addr;
     size = ota_write_size - 32;
     
-    while(size >= 4096){
-        bl_flash_read(addr, ota_buffer, 4096);
-        bl_sha_update(&ctx, ota_buffer, 4096);
-        addr += 4096;
-        size -= 4096;
+    while(size >= HAL_OTA_BUFFER_SIZE){
+        bl_flash_read(addr, ota_buffer, HAL_OTA_BUFFER_SIZE);
+        bl_sha_update(&ctx, ota_buffer, HAL_OTA_BUFFER_SIZE);
+        addr += HAL_OTA_BUFFER_SIZE;
+        size -= HAL_OTA_BUFFER_SIZE;
     }
     
     if(size != 0){
@@ -272,3 +294,47 @@ finish:
     
     return ret;
 }
+
+
+#if 0
+// Select partition_cfg_1M.toml for test. FW0: address=0x3000, size=0x90000
+// Download ota pt (partition/partition.bin) to flash address 0x60000 if needed
+// Download ota fw (ota/FW_OTA.bin.hash) to flash address 0x61000
+void hal_ota_test(uint32_t fw_size)
+{
+    uint32_t addr = 0x61000;
+    uint32_t size = fw_size;
+    uint8_t buffer[256];
+    uint32_t n = sizeof(buffer);
+    uint32_t t0, t1;
+    
+    t0 = bl_timer_now_us();
+    
+#if 1
+    // will ota fw only
+    hal_ota_start(NULL, 0);
+#else
+    // will ota pt&fw
+    uint8_t pt[sizeof(PtTable_Stuff_Config)];
+    bl_flash_read(0x60000, pt, sizeof(PtTable_Stuff_Config));
+    hal_ota_start(pt, sizeof(PtTable_Stuff_Config));
+#endif
+    
+    while(size >= n){
+        bl_flash_read(addr, buffer, n);
+        hal_ota_update(buffer, n);
+        addr += n;
+        size -= n;
+    }
+    
+    if(size != 0){
+        bl_flash_read(addr, buffer, size);
+        hal_ota_update(buffer, size);
+    }
+    
+    hal_ota_finish();
+    
+    t1 = bl_timer_now_us();
+    printf("[OTA] time cost: %lu us\r\n", t1 - t0);
+}
+#endif

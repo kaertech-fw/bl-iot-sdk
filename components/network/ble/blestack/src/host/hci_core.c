@@ -10,7 +10,7 @@
 #include <zephyr.h>
 #include <string.h>
 #include <stdio.h>
-#include <sys/errno.h>
+#include <bt_errno.h>
 #include <atomic.h>
 #include <misc/util.h>
 #include <misc/slist.h>
@@ -27,7 +27,7 @@
 #include <hci_driver.h>
 
 #define BT_DBG_ENABLED IS_ENABLED(CONFIG_BT_DEBUG_HCI_CORE)
-#include "log.h"
+#include "bt_log.h"
 
 #include "rpa.h"
 #include "keys.h"
@@ -44,7 +44,11 @@
 #include "../include/bluetooth/crypto.h"
 #include "settings.h"
 #if defined(BFLB_BLE)
+#if defined(CONFIG_BT_HOST_HCI_TL)
+#include "bl_hci_tl.h"
+#else
 #include "bl_hci_wrapper.h"
+#endif
 #if defined(BL702) || defined(BL602)
 #include "ble_lib_api.h"
 #else
@@ -486,6 +490,7 @@ int bt_hci_cmd_send_sync(u16_t opcode, struct net_buf *buf,
 			break;
 		#endif
 		default:
+			BT_ERR("status  0x%02x", cmd(buf)->status);
 			err = -EIO;
 			break;
 		}
@@ -527,7 +532,12 @@ static int set_advertise_enable(bool enable)
 	struct net_buf *buf;
 	struct cmd_state_set state;
 	int err;
-
+	#if defined(CFG_BLE_ADV_TWO_PAYLOAD_IN_ONE_ADV_INTERVAL_WITH_ROME_CODE)
+	if(atomic_test_bit(bt_dev.flags, BT_DEV_ADVERTISING2_SETTING)){
+		buf = bt_hci_cmd_create(BT_HCI_OP_VS_LE_SET_ADV_EN_CMD_OPCODE, 1);
+	}
+	else
+	#endif /* CFG_BLE_ADV_TWO_PAYLOAD_IN_ONE_ADV_INTERVAL_WITH_ROME_CODE */
 	buf = bt_hci_cmd_create(BT_HCI_OP_LE_SET_ADV_ENABLE, 1);
 	if (!buf) {
 		return -ENOBUFS;
@@ -538,10 +548,21 @@ static int set_advertise_enable(bool enable)
 	} else {
 		net_buf_add_u8(buf, BT_HCI_LE_ADV_DISABLE);
 	}
-
+	#if defined(CFG_BLE_ADV_TWO_PAYLOAD_IN_ONE_ADV_INTERVAL_WITH_ROME_CODE)
+	if(atomic_test_bit(bt_dev.flags, BT_DEV_ADVERTISING2_SETTING)){
+		cmd_state_set_init(&state, bt_dev.flags, BT_DEV_ADVERTISING2, enable);
+	}
+	else
+	#endif /* CFG_BLE_ADV_TWO_PAYLOAD_IN_ONE_ADV_INTERVAL_WITH_ROME_CODE */
 	cmd_state_set_init(&state, bt_dev.flags, BT_DEV_ADVERTISING, enable);
 	cmd(buf)->state = &state;
 
+	#if defined(CFG_BLE_ADV_TWO_PAYLOAD_IN_ONE_ADV_INTERVAL_WITH_ROME_CODE)
+	if(atomic_test_bit(bt_dev.flags, BT_DEV_ADVERTISING2_SETTING)){
+		err = bt_hci_cmd_send_sync(BT_HCI_OP_VS_LE_SET_ADV_EN_CMD_OPCODE, buf, NULL);
+	}
+	else
+	#endif /* CFG_BLE_ADV_TWO_PAYLOAD_IN_ONE_ADV_INTERVAL_WITH_ROME_CODE */
 	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_ADV_ENABLE, buf, NULL);
 	if (err) {
 		return err;
@@ -800,8 +821,11 @@ static void hci_acl(struct net_buf *buf)
 	u8_t flags;
 
 	BT_DBG("buf %p", buf);
-
-	BT_ASSERT(buf->len >= sizeof(*hdr));
+	if (buf->len < sizeof(*hdr)) {
+		BT_ERR("Invalid HCI ACL packet size (%u)", buf->len);
+		net_buf_unref(buf);
+		return;
+	}
 
 	hdr = net_buf_pull_mem(buf, sizeof(*hdr));
 	len = sys_le16_to_cpu(hdr->len);
@@ -841,9 +865,15 @@ static void hci_data_buf_overflow(struct net_buf *buf)
     (void) evt;
 }
 
+#if defined(BFLB_BLE_NOT_ALLOCATE_RX_NETBUF_FOR_NUM_OF_COMPLETED_PKTS_EVT)
+void hci_num_completed_packets(struct bt_hci_evt_num_completed_packets *evt)
+#else
 static void hci_num_completed_packets(struct net_buf *buf)
+#endif
 {
+	#if !defined(BFLB_BLE_NOT_ALLOCATE_RX_NETBUF_FOR_NUM_OF_COMPLETED_PKTS_EVT)
 	struct bt_hci_evt_num_completed_packets *evt = (void *)buf->data;
+	#endif
 	int i;
 
 	BT_DBG("num_handles %u", evt->num_handles);
@@ -900,9 +930,6 @@ static void hci_num_completed_packets(struct net_buf *buf)
 
 			k_work_submit(&conn->tx_complete_work);
 			k_sem_give(bt_conn_get_pkts(conn));
-#if defined(BFLB_BLE)
-            k_sem_give(&g_poll_sem);
-#endif
 		}
 
 		bt_conn_unref(conn);
@@ -1167,14 +1194,6 @@ static void hci_disconn_complete(struct net_buf *buf)
 #endif /* defined(CONFIG_BT_CENTRAL) && !defined(CONFIG_BT_WHITELIST) */
 
 	bt_conn_unref(conn);
-
-#ifdef BFLB_BLE_PATCH_FREE_ALLOCATED_BUFFER_IN_OS
-    k_queue_free(&conn->tx_queue._queue);
-    conn->tx_queue._queue.hdl = NULL;
-    if(conn->update_work.timer.timer.hdl){
-        k_delayed_work_del_timer(&conn->update_work);
-    }
-#endif
 
 #if defined(BFLB_RELEASE_CMD_SEM_IF_CONN_DISC)
 	hci_release_conn_related_cmd();
@@ -1579,11 +1598,15 @@ static void enh_conn_complete(struct bt_hci_evt_le_enh_conn_complete *evt)
 		 * this is how this le connection complete for slave occurred.
 		 */
 		if (atomic_test_bit(bt_dev.flags, BT_DEV_KEEP_ADVERTISING) &&
-		    BT_LE_STATES_SLAVE_CONN_ADV(bt_dev.le.states)) {
+			BT_LE_STATES_SLAVE_CONN_ADV(bt_dev.le.states)
+			#if defined(BFLB_BLE_REJECT_CONNECTABLE_ADV_IF_MAX_LINKS_REACH)
+			 && atomic_test_bit(bt_dev.flags,BT_DEV_ADVERTISING_CONNECTABLE) &&
+			(bt_conn_get_remote_dev_info(NULL) < CONFIG_BT_MAX_CONN)
+			#endif
+			) {
 			if (IS_ENABLED(CONFIG_BT_PRIVACY)) {
 				le_set_private_addr(bt_dev.adv_id);
 			}
-
 			set_advertise_enable(true);
 		}
 	}
@@ -1595,6 +1618,8 @@ static void enh_conn_complete(struct bt_hci_evt_le_enh_conn_complete *evt)
 		    atomic_test_bit(bt_dev.flags, BT_DEV_AUTO_CONN)) {
 			conn->id = BT_ID_DEFAULT;
 			atomic_clear_bit(bt_dev.flags, BT_DEV_AUTO_CONN);
+			/*bouffalo fix: it does bt_conn_unref at the end of enh_conn_complete.*/
+			bt_conn_ref(conn);
 		}
 
 		bt_addr_le_copy(&conn->le.resp_addr, &peer_addr);
@@ -1632,6 +1657,15 @@ static void enh_conn_complete(struct bt_hci_evt_le_enh_conn_complete *evt)
 	if (conn->state != BT_CONN_CONNECTED) {
 		goto done;
 	}
+
+	#if defined(BFLB_BLE_REJECT_CONNECTABLE_ADV_IF_MAX_LINKS_REACH)
+	if ((evt->role == BT_HCI_ROLE_MASTER) &&
+		atomic_test_bit(bt_dev.flags, BT_DEV_ADVERTISING) &&
+		atomic_test_bit(bt_dev.flags,BT_DEV_ADVERTISING_CONNECTABLE) &&
+		bt_conn_get_remote_dev_info(NULL) == CONFIG_BT_MAX_CONN){
+		err = bt_le_adv_stop();
+	}
+	#endif
 
 	if ((evt->role == BT_HCI_ROLE_MASTER) ||
 	    BT_FEAT_LE_SLAVE_FEATURE_XCHG(bt_dev.le.features)) {
@@ -1763,7 +1797,7 @@ done:
 	bt_conn_unref(conn);
 }
 
-#if defined(CONFIG_BT_DATA_LEN_UPDATE)
+#if defined(CONFIG_USER_DATA_LEN_UPDATE)
 static void le_data_len_change(struct net_buf *buf)
 {
 	struct bt_hci_evt_le_data_len_change *evt = (void *)buf->data;
@@ -1788,11 +1822,13 @@ static void le_data_len_change(struct net_buf *buf)
 	BT_DBG("max. tx: %u (%uus), max. rx: %u (%uus)", max_tx_octets,
 	       max_tx_time, max_rx_octets, max_rx_time);
 
+	notify_le_datalen_updated(conn,max_tx_octets,
+	       max_tx_time, max_rx_octets, max_rx_time);
 	/* TODO use those */
 
 	bt_conn_unref(conn);
 }
-#endif /* CONFIG_BT_DATA_LEN_UPDATE */
+#endif /* CONFIG_USER_DATA_LEN_UPDATE */
 
 #if defined(CONFIG_BT_PHY_UPDATE)
 static void le_phy_update_complete(struct net_buf *buf)
@@ -1988,6 +2024,14 @@ static void check_pending_conn(const bt_addr_le_t *id_addr,
 	if (!conn) {
 		return;
 	}
+    
+	#if defined(BFLB_BLE_PATCH_AVOID_CONNECT_DISCONNECT_RISK)
+	if(conn->disconnect_was_triggered == true){
+		bt_conn_unref(conn);
+		return;
+	}
+	conn->notPermit_disconnect = true;
+	#endif
 
 	if (atomic_test_bit(bt_dev.flags, BT_DEV_SCANNING) &&
 	    set_le_scan_enable(BT_HCI_LE_SCAN_DISABLE)) {
@@ -2000,10 +2044,16 @@ static void check_pending_conn(const bt_addr_le_t *id_addr,
 	}
 	
 	bt_conn_set_state(conn, BT_CONN_CONNECT);
+	#if defined(BFLB_BLE_PATCH_AVOID_CONNECT_DISCONNECT_RISK)
+	conn->notPermit_disconnect = false;
+	#endif
 	bt_conn_unref(conn);
 	return;
 
 failed:
+	#if defined(BFLB_BLE_PATCH_AVOID_CONNECT_DISCONNECT_RISK)
+	conn->notPermit_disconnect = false;
+	#endif
 	conn->err = BT_HCI_ERR_UNSPECIFIED;
 	bt_conn_set_state(conn, BT_CONN_DISCONNECTED);
 	bt_conn_unref(conn);
@@ -2088,6 +2138,10 @@ int bt_unpair(u8_t id, const bt_addr_le_t *addr)
 		if (conn->type == BT_CONN_TYPE_LE) {
 			keys = conn->le.keys;
 			conn->le.keys = NULL;
+			#if defined(BFLB_BLE_PATCH_DO_GATT_CLEAR_IF_UNPAIRED)
+			if (bt_addr_le_cmp(addr, &conn->le.dst))
+			memcpy((void *)addr, (void *)&conn->le.dst, sizeof(bt_addr_le_t));
+			#endif
 		}
 
 		bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
@@ -2101,18 +2155,21 @@ int bt_unpair(u8_t id, const bt_addr_le_t *addr)
 		}
 	}
 
+    #if !defined(BFLB_BLE_PATCH_DO_GATT_CLEAR_IF_UNPAIRED)
+	if (IS_ENABLED(CONFIG_BT_SETTINGS))
+	#endif
+	{
+		bt_gatt_clear(id, addr);
+	}
+
 	if (IS_ENABLED(CONFIG_BT_SMP)) {
 		if (!keys) {
 			keys = bt_keys_find_addr(id, addr);
 		}
 
 		if (keys) {
-			bt_keys_clear(keys);
+			bt_keys_clear(keys);//will clear addr
 		}
-	}
-
-	if (IS_ENABLED(CONFIG_BT_SETTINGS)) {
-		bt_gatt_clear(id, addr);
 	}
 
 	return 0;
@@ -2197,11 +2254,11 @@ static int accept_sco_conn(const bt_addr_t *bdaddr, struct bt_conn *sco_conn, ui
 
 	cp->tx_bandwidth = 0x00001f40;
 	cp->rx_bandwidth = 0x00001f40;
-	cp->max_latency = 0x0007;
+	cp->max_latency = 0xFFFF;
     if(link_type == BT_HCI_SCO)
 	    cp->retrans_effort = 0;
     else
-        cp->retrans_effort = 1;
+        cp->retrans_effort = 2;
     
 	cp->content_format = BT_VOICE_CVSD_16BIT;
 #if defined CONFIG_BT_HFP
@@ -2472,13 +2529,8 @@ static void link_key_notify(struct net_buf *buf)
 	struct bt_hci_evt_link_key_notify *evt = (void *)buf->data;
 	struct bt_conn *conn;
 
-        printf("bredr link key: ");
-        for(int i = 0; i < 16; i++)
-        {
-            printf("0x%02x ", evt->link_key[i]);
-        }
-        printf("\n");
-
+        BT_WARN("BREDR Link Key: %s\r\n",bt_hex(evt->link_key,BT_SMP_MAX_ENC_KEY_SIZE));
+	
 	conn = bt_conn_lookup_addr_br(&evt->bdaddr);
 	if (!conn) {
 		BT_ERR("Can't find conn for %s", bt_addr_str(&evt->bdaddr));
@@ -3754,6 +3806,7 @@ static void le_ltk_request(struct net_buf *buf)
 
 	if (bt_smp_request_ltk(conn, evt->rand, evt->ediv, ltk)) {
 		le_ltk_reply(handle, ltk);
+		BT_WARN("BLE LTK: %s\r\n",bt_hex(ltk,BT_SMP_MAX_ENC_KEY_SIZE));
 	} else {
 		le_ltk_neg_reply(handle);
 	}
@@ -4084,11 +4137,25 @@ int bt_le_scan_update(bool fast_scan)
 		//atomic_set_bit(bt_dev.flags, BT_DEV_SCAN_FILTER_DUP);
 		atomic_clear_bit(bt_dev.flags, BT_DEV_SCAN_FILTER_DUP);
 
+		#if defined(BFLB_BLE_NOT_USE_BACKGROUD_SCAN_PARAMETERS_IF_NOT_ATUO_CONN_WITHOUT_WHITELIST)
+		if (!atomic_test_bit(conn->flags, BT_CONN_AUTO_CONNECT))
+		{
+			fast_scan = true;
+		}
+		#endif
+
 		bt_conn_unref(conn);
 
 		if (fast_scan) {
+			#if defined(BFLB_BLE_SUPPORT_CUSTOMIZED_SCAN_PARAMERS_IN_GENERAL_CONN_ESTABLISH)
+			extern u16_t scan_intvl_in_general_conn_est;
+			extern u16_t scan_window_in_general_conn_est;
+			interval = scan_intvl_in_general_conn_est;
+			window = scan_window_in_general_conn_est;
+			#else
 			interval = BT_GAP_SCAN_FAST_INTERVAL;
 			window = BT_GAP_SCAN_FAST_WINDOW;
+			#endif
 		} else {
 			interval = CONFIG_BT_BACKGROUND_SCAN_INTERVAL;
 			window = CONFIG_BT_BACKGROUND_SCAN_WINDOW;
@@ -4256,10 +4323,10 @@ static const struct event_handler meta_events[] = {
 		      sizeof(struct bt_hci_evt_le_remote_feat_complete)),
 	EVENT_HANDLER(BT_HCI_EVT_LE_CONN_PARAM_REQ, le_conn_param_req,
 		      sizeof(struct bt_hci_evt_le_conn_param_req)),
-#if defined(CONFIG_BT_DATA_LEN_UPDATE)
+#if defined(CONFIG_USER_DATA_LEN_UPDATE)
 	EVENT_HANDLER(BT_HCI_EVT_LE_DATA_LEN_CHANGE, le_data_len_change,
 		      sizeof(struct bt_hci_evt_le_data_len_change)),
-#endif /* CONFIG_BT_DATA_LEN_UPDATE */
+#endif /* CONFIG_USER_DATA_LEN_UPDATE */
 #if defined(CONFIG_BT_PHY_UPDATE)
 	EVENT_HANDLER(BT_HCI_EVT_LE_PHY_UPDATE_COMPLETE,
 		      le_phy_update_complete,
@@ -4358,7 +4425,11 @@ static void hci_event(struct net_buf *buf)
 {
 	struct bt_hci_evt_hdr *hdr;
 
-	BT_ASSERT(buf->len >= sizeof(*hdr));
+	if (buf->len < sizeof(*hdr)) {
+		BT_ERR("Invalid HCI ACL packet size (%u)", buf->len);
+		net_buf_unref(buf);
+		return;
+	}
 
 	hdr = net_buf_pull_mem(buf, sizeof(*hdr));
 	BT_DBG("event 0x%02x", hdr->evt);
@@ -4746,7 +4817,7 @@ static int le_set_event_mask(void)
 			mask |= BT_EVT_MASK_LE_CONN_PARAM_REQ;
 		}
 
-		if (IS_ENABLED(CONFIG_BT_DATA_LEN_UPDATE) &&
+		if (IS_ENABLED(CONFIG_USER_DATA_LEN_UPDATE)&&
 		    BT_FEAT_LE_DLE(bt_dev.le.features)) {
 			mask |= BT_EVT_MASK_LE_DATA_LEN_CHANGE;
 		}
@@ -5126,7 +5197,7 @@ static int br_init(void)
 	}
 
 	name_cp = net_buf_add(buf, sizeof(*name_cp));
-	strncpy((char *)name_cp->local_name, CONFIG_BT_DEVICE_NAME,
+	strlcpy((char *)name_cp->local_name, CONFIG_BT_DEVICE_NAME,
 		sizeof(name_cp->local_name));
 
 	err = bt_hci_cmd_send_sync(BT_HCI_OP_WRITE_LOCAL_NAME, buf, NULL);
@@ -5547,9 +5618,11 @@ static const struct event_handler prio_events[] = {
 	EVENT_HANDLER(BT_HCI_EVT_DATA_BUF_OVERFLOW,
 		      hci_data_buf_overflow,
 		      sizeof(struct bt_hci_evt_data_buf_overflow)),
+	#if !defined(BFLB_BLE_NOT_ALLOCATE_RX_NETBUF_FOR_NUM_OF_COMPLETED_PKTS_EVT)
 	EVENT_HANDLER(BT_HCI_EVT_NUM_COMPLETED_PACKETS,
 		      hci_num_completed_packets,
 		      sizeof(struct bt_hci_evt_num_completed_packets)),
+	#endif
 #endif /* CONFIG_BT_CONN */
 };
 
@@ -5560,7 +5633,11 @@ int bt_recv_prio(struct net_buf *buf)
 	bt_monitor_send(bt_monitor_opcode(buf), buf->data, buf->len);
 
 	BT_ASSERT(bt_buf_get_type(buf) == BT_BUF_EVT);
-	BT_ASSERT(buf->len >= sizeof(*hdr));
+	if (buf->len < sizeof(*hdr)) {
+		BT_ERR("Invalid HCI ACL packet size (%u)", buf->len);
+		net_buf_unref(buf);
+		return 0;
+	}
 
 	hdr = net_buf_pull_mem(buf, sizeof(*hdr));
 	BT_ASSERT(bt_hci_evt_is_prio(hdr->evt));
@@ -5659,10 +5736,12 @@ static int bt_init(void)
 #endif
 
 #if defined(BFLB_BLE)
+#if !defined (CONFIG_BT_HOST_HCI_TL)
     err = bl_onchiphci_interface_init();
     if (err) {
 		return err;
 	}
+#endif
 #if defined(BFLB_HOST_ASSISTANT)
 	blhast_init(host_assist_cb);
 #endif
@@ -5767,6 +5846,14 @@ static void hci_rx_thread(void)
 	}
 }
 #endif /* !CONFIG_BT_RECV_IS_RX_THREAD */
+
+bool bt_is_ready(void)
+{
+    if(atomic_test_bit(bt_dev.flags, BT_DEV_READY))
+        return true;
+    else
+        return false;
+}
 
 int bt_enable(bt_ready_cb_t cb)
 {
@@ -5945,9 +6032,12 @@ extern struct net_buf_pool prep_pool;
 #if defined(CONFIG_BT_BREDR)
 extern struct net_buf_pool br_sig_pool;
 extern struct net_buf_pool sdp_pool;
+extern struct net_buf_pool dummy_pool;
 #if defined CONFIG_BT_HFP
 extern struct net_buf_pool hf_pool;
-extern struct net_buf_pool dummy_pool;
+#endif
+#if defined CONFIG_BT_SPP
+extern struct net_buf_pool spp_pool;
 #endif
 #endif
 #endif
@@ -5971,7 +6061,7 @@ int bt_disable_action(void)
     //delete sem
     k_sem_delete(&bt_dev.ncmd_sem);
     k_sem_delete(&g_poll_sem);
-    #if defined(CONFIG_BT_SMP)
+    #if defined(CONFIG_BT_ECC) && defined(CONFIG_BT_SMP)
     k_sem_delete(&sc_local_pkey_ready);
     #endif
     #if defined(CONFIG_BT_CONN)
@@ -5999,9 +6089,12 @@ int bt_disable_action(void)
     #if defined(CONFIG_BT_BREDR)
     net_buf_deinit(&br_sig_pool);
     net_buf_deinit(&sdp_pool);
+    net_buf_deinit(&dummy_pool);
     #if defined CONFIG_BT_HFP
     net_buf_deinit(&hf_pool);
-    net_buf_deinit(&dummy_pool);
+    #endif
+    #if defined CONFIG_BT_SPP
+    net_buf_deinit(&spp_pool);
     #endif
     #endif
     #endif//defined(CONFIG_BT_CONN)
@@ -6009,9 +6102,9 @@ int bt_disable_action(void)
     net_buf_deinit(&discardable_pool);
     #endif
     #endif//defined(BFLB_DYNAMIC_ALLOC_MEM)
-
+#if !defined (CONFIG_BT_HOST_HCI_TL)
     bl_onchiphci_interface_deinit();
-
+#endif
     //delete task
     #if defined(BL602) || defined(BL702)
     ble_controller_deinit();
@@ -6489,7 +6582,7 @@ static inline int bt_le_name_update(const struct bt_data *ad, size_t ad_len)
 		for (i = 0; i < ad_len; i++) {
 			if (ad[i].type == BT_DATA_NAME_COMPLETE ||
 			    ad[i].type == BT_DATA_NAME_SHORTENED) {
-				strncpy(name,(char*)ad[i].data,ad[i].data_len);
+				strlcpy(name,(char*)ad[i].data,ad[i].data_len+1);
 				ret = bt_set_name(name);
 			}
 		}
@@ -6640,13 +6733,13 @@ int bt_le_adv_start_internal(const struct bt_le_adv_param *param,
 	if (param->options & BT_LE_ADV_OPT_CONNECTABLE) {
 		if (IS_ENABLED(CONFIG_BT_PRIVACY) &&
 		    !(param->options & BT_LE_ADV_OPT_USE_IDENTITY)) {
-		    #if defined(CONFIG_BT_STACK_PTS) || defined(CONFIG_AUTO_PTS)
-            if(param->addr_type == BT_ADDR_LE_RANDOM_ID)
-                err = le_set_private_addr(param->id);
-            else if(param->addr_type == BT_ADDR_LE_RANDOM)
-                err = le_set_non_resolv_private_addr(param->id);
+            #if defined(CONFIG_BT_STACK_PTS) || defined(CONFIG_AUTO_PTS)
+            if(param->addr_type == BT_ADDR_TYPE_RPA)
+              err = le_set_private_addr(param->id);
+            else if(param->addr_type == BT_ADDR_TYPE_NON_RPA)
+              err = le_set_non_resolv_private_addr(param->id);
             #else 
-                err = le_set_private_addr(param->id);
+              err = le_set_private_addr(param->id);
             #endif
 			if (err) {
 				return err;
@@ -6654,7 +6747,12 @@ int bt_le_adv_start_internal(const struct bt_le_adv_param *param,
 
 			if (BT_FEAT_LE_PRIVACY(bt_dev.le.features)) {
                 #if defined(CONFIG_BT_STACK_PTS) || defined(CONFIG_AUTO_PTS)
-                set_param.own_addr_type = param->addr_type;
+                if(param->addr_type == BT_ADDR_TYPE_RPA)
+                    set_param.own_addr_type = BT_ADDR_LE_RANDOM_ID;
+                else if(param->addr_type == BT_ADDR_TYPE_NON_RPA)
+                    set_param.own_addr_type = BT_ADDR_LE_RANDOM;
+                else if(param->addr_type == BT_ADDR_LE_PUBLIC)
+                    set_param.own_addr_type = BT_ADDR_LE_PUBLIC;
                 #else
 				set_param.own_addr_type =
 					BT_HCI_OWN_ADDR_RPA_OR_RANDOM;
@@ -6702,6 +6800,12 @@ int bt_le_adv_start_internal(const struct bt_le_adv_param *param,
 			set_param.type = BT_LE_ADV_IND;
 		}
 	} else {
+		#if defined(CONFIG_BT_MESH_V1d1) && (defined(CONFIG_BT_STACK_PTS) || defined(CONFIG_AUTO_PTS))
+		if (param->options & BT_LE_ADV_OPT_USE_NRPA) {
+			le_set_non_resolv_private_addr(param->id);
+			set_param.own_addr_type = BT_ADDR_LE_RANDOM;
+		} else
+		#endif /* CONFIG_BT_MESH_V1d1 */
 		if (param->options & BT_LE_ADV_OPT_USE_IDENTITY) {
 			if (id_addr->type == BT_ADDR_LE_RANDOM) {
 				err = set_random_address(&id_addr->a);
@@ -6710,25 +6814,15 @@ int bt_le_adv_start_internal(const struct bt_le_adv_param *param,
 			set_param.own_addr_type = id_addr->type;
 		} else {
 		    #if defined(BFLB_BLE) && !defined(CONFIG_BT_MESH)
-            #if defined(CONFIG_BT_STACK_PTS) || defined(CONFIG_AUTO_PTS)
-            if(param->addr_type == BT_ADDR_LE_RANDOM_ID)
-                err = le_set_private_addr(param->id);
-            else if(param->addr_type == BT_ADDR_LE_RANDOM)
-                err = le_set_non_resolv_private_addr(param->id);
-            #else
-			//#if !defined(CONFIG_BT_ADV_WITH_PUBLIC_ADDR)
-			//err = le_set_private_addr(param->id);
-			//#endif
-            #endif//CONFIG_BT_STACK_PTS
-            #if defined(CONFIG_BT_STACK_PTS) || defined(CONFIG_AUTO_PTS)
-            set_param.own_addr_type = param->addr_type;
-			#else
-			    //set_param.own_addr_type = BT_ADDR_LE_RANDOM;
-				//#if defined(CONFIG_BT_ADV_WITH_PUBLIC_ADDR)
-			set_param.own_addr_type = BT_ADDR_LE_PUBLIC;
-				//#endif
-				#endif
-            #endif
+			if (IS_ENABLED(CONFIG_BT_PRIVACY))
+			{
+				err = le_set_private_addr(param->id);
+				set_param.own_addr_type = BT_ADDR_LE_RANDOM;
+			}else
+			{
+				set_param.own_addr_type = BT_ADDR_LE_PUBLIC;
+			}
+			#endif
 		}
 
 		if (err) {
@@ -6833,9 +6927,21 @@ int set_adv_enable(bool enable)
 		return -EAGAIN;
 	}
 
-    if (atomic_test_bit(bt_dev.flags, BT_DEV_ADVERTISING)) {
+	#if defined(CFG_BLE_ADV_TWO_PAYLOAD_IN_ONE_ADV_INTERVAL_WITH_ROME_CODE)
+	if ((!atomic_test_bit(bt_dev.flags, BT_DEV_ADVERTISING2_SETTING) &&
+		atomic_test_bit(bt_dev.flags, BT_DEV_ADVERTISING) && enable ) ||
+		((atomic_test_bit(bt_dev.flags, BT_DEV_ADVERTISING2_SETTING) &&
+		atomic_test_bit(bt_dev.flags, BT_DEV_ADVERTISING2)) && enable)) {
+	#else
+	if (atomic_test_bit(bt_dev.flags, BT_DEV_ADVERTISING) && enable) {
+	#endif /* CFG_BLE_ADV_TWO_PAYLOAD_IN_ONE_ADV_INTERVAL_WITH_ROME_CODE */
 		return -EALREADY;
 	}
+    
+	#if defined(BFLB_BLE_REJECT_CONNECTABLE_ADV_IF_MAX_LINKS_REACH)
+	if (enable && atomic_test_bit(bt_dev.flags,BT_DEV_ADVERTISING_CONNECTABLE) && bt_conn_get_remote_dev_info(NULL) == CONFIG_BT_MAX_CONN)
+		return -EACCES;
+	#endif
     
 	err = set_advertise_enable(enable);
 	if (err) {
@@ -7004,11 +7110,19 @@ int set_ad_and_rsp_d(u16_t hci_op, u8_t *data, u32_t ad_len)
 	struct net_buf *buf;
 	u8_t size;
 
-	if(BT_HCI_OP_LE_SET_ADV_DATA == hci_op){
+	if(BT_HCI_OP_LE_SET_ADV_DATA == hci_op 
+		#if defined(CFG_BLE_ADV_TWO_PAYLOAD_IN_ONE_ADV_INTERVAL_WITH_ROME_CODE)
+		|| BT_HCI_OP_VS_LE_SET_ADV_DATA_CMD_OPCODE == hci_op
+		#endif
+		){
 
 		size = sizeof(struct bt_hci_cp_le_set_adv_data);
 
-	}else if(BT_HCI_OP_LE_SET_SCAN_RSP_DATA == hci_op){
+	}else if(BT_HCI_OP_LE_SET_SCAN_RSP_DATA == hci_op
+		#if defined(CFG_BLE_ADV_TWO_PAYLOAD_IN_ONE_ADV_INTERVAL_WITH_ROME_CODE)
+		|| BT_HCI_OP_VS_LE_SET_SCAN_RSP_DATA_CMD_OPCODE == hci_op
+		#endif
+		){
 
 		size = sizeof(struct bt_hci_cp_le_set_scan_rsp_data);
 
@@ -7020,27 +7134,35 @@ int set_ad_and_rsp_d(u16_t hci_op, u8_t *data, u32_t ad_len)
 		return -ENOBUFS;
 	}
 
-	if(BT_HCI_OP_LE_SET_ADV_DATA == hci_op){
+	if(BT_HCI_OP_LE_SET_ADV_DATA == hci_op
+		#if defined(CFG_BLE_ADV_TWO_PAYLOAD_IN_ONE_ADV_INTERVAL_WITH_ROME_CODE)
+		|| BT_HCI_OP_VS_LE_SET_ADV_DATA_CMD_OPCODE == hci_op
+		#endif
+		){
 
 		struct bt_hci_cp_le_set_adv_data *set_data  = net_buf_add(buf, size);
 		memset(set_data, 0, size);
 		set_data->len = ad_len;	
 
-		if (set_data->len > 30) {
+		if (set_data->len > 31) {
 			net_buf_unref(buf);
 			return -ENOBUFS;
 		}
 
 		memcpy(set_data->data,data,set_data->len);
 
-	}else if(BT_HCI_OP_LE_SET_SCAN_RSP_DATA == hci_op){
+	}else if(BT_HCI_OP_LE_SET_SCAN_RSP_DATA == hci_op
+		#if defined(CFG_BLE_ADV_TWO_PAYLOAD_IN_ONE_ADV_INTERVAL_WITH_ROME_CODE)
+		|| BT_HCI_OP_VS_LE_SET_SCAN_RSP_DATA_CMD_OPCODE == hci_op
+		#endif
+		){
 
 		struct bt_hci_cp_le_set_scan_rsp_data *set_data  = net_buf_add(buf, size);
 		memset(set_data, 0, size);
 
 		set_data->len = ad_len;	
 
-		if (set_data->len > 30) {
+		if (set_data->len > 31) {
 			net_buf_unref(buf);
 			return -ENOBUFS;
 		}
@@ -7112,16 +7234,67 @@ int bt_le_adv_start(const struct bt_le_adv_param *param,
 		    const struct bt_data *ad, size_t ad_len,
 		    const struct bt_data *sd, size_t sd_len)
 {
+	int err = 0;
 	if (param->options & BT_LE_ADV_OPT_DIR_MODE_LOW_DUTY) {
 		return -EINVAL;
 	}
+	#if defined(CFG_BLE_ADV_TWO_PAYLOAD_IN_ONE_ADV_INTERVAL_WITH_ROME_CODE)
+	int second_adv_flag = 0;
 
-	return bt_le_adv_start_internal(param, ad, ad_len, sd, sd_len, NULL);
+	if (atomic_test_bit(bt_dev.flags, BT_DEV_ADVERTISING2)) {
+		atomic_set_bit(bt_dev.flags, BT_DEV_ADVERTISING2_SETTING);
+		err = bt_le_adv_stop();
+		atomic_clear_bit(bt_dev.flags, BT_DEV_ADVERTISING2_SETTING);
+		if (err) {
+			BT_ERR("Stop seconed adv: %d", err);
+			return -EBUSY;
+		}
+		second_adv_flag = 1;
+	}
+	#endif
+
+	#if defined(BFLB_BLE_REJECT_CONNECTABLE_ADV_IF_MAX_LINKS_REACH)
+	if(param->options & BT_LE_ADV_OPT_CONNECTABLE && bt_conn_get_remote_dev_info(NULL) == CONFIG_BT_MAX_CONN)
+	{
+		return -EACCES;
+	}
+	#endif
+
+	err = bt_le_adv_start_internal(param, ad, ad_len, sd, sd_len, NULL);
+	if(err){
+		return err;
+	}
+	#if defined(CFG_BLE_ADV_TWO_PAYLOAD_IN_ONE_ADV_INTERVAL_WITH_ROME_CODE)
+	if(second_adv_flag){
+		atomic_set_bit(bt_dev.flags, BT_DEV_ADVERTISING2_SETTING);
+		err = set_adv_enable(true);
+		atomic_clear_bit(bt_dev.flags, BT_DEV_ADVERTISING2_SETTING);
+		if(err){
+			BT_ERR("Re-enable second adv failed: %d.", err);
+			return -EBUSY;
+		}
+	}
+	#endif
+	return err;
 }
 
 int bt_le_adv_stop(void)
 {
 	int err;
+
+	#if defined(CFG_BLE_ADV_TWO_PAYLOAD_IN_ONE_ADV_INTERVAL_WITH_ROME_CODE)
+	if(atomic_test_bit(bt_dev.flags, BT_DEV_ADVERTISING2_SETTING)){
+		if (!atomic_test_bit(bt_dev.flags, BT_DEV_ADVERTISING2)) {
+			return 0;
+		}
+
+		err = set_advertise_enable(false);
+		if (err) {
+			return err;
+		}
+		return 0;
+	}
+	#endif /* CFG_BLE_ADV_TWO_PAYLOAD_IN_ONE_ADV_INTERVAL_WITH_ROME_CODE */
 
 	/* Make sure advertising is not re-enabled later even if it's not
 	 * currently enabled (i.e. BT_DEV_ADVERTISING is not set).
@@ -7656,7 +7829,37 @@ int bt_set_bd_addr(const bt_addr_t *addr)
 	return 0;
 }
 
+#if !defined(BL602) && !defined(BL702)
+int bt_get_controller_sdk_version(struct bt_controller_sdk_ver *version)
+{
+    struct net_buf *rsp;
+    struct bt_hci_rp_get_controller_sdk_ver *rp;
 
+    if(!version)
+		return -EINVAL;
+
+    /* Get controller sdk version */
+    int err = bt_hci_cmd_send_sync(BT_HCI_OP_VS_GET_CONTROLLER_SDK_VER, NULL, &rsp);
+    if (err) {
+		BT_ERR("Fail to get controller sdk ver,err=%d", err);
+		return err;
+    }
+
+    rp = (void *)rsp->data;
+
+    BT_DBG("status 0x%02x", rp->status);
+
+    version->status = rp->status;
+    version->ver_major = rp->ver_major;
+    version->ver_minor = rp->ver_minor;
+    version->ver_patch = rp->ver_patch;
+    version->sdk_commit_id = rp->sdk_commit_id[0]<<24 | rp->sdk_commit_id[1]<<16 | rp->sdk_commit_id[2]<<8 | rp->sdk_commit_id[3];
+
+    net_buf_unref(rsp);
+
+    return 0;
+}
+#endif
 
 int bt_buf_get_rx_avail_cnt(void)
 {
@@ -8023,6 +8226,72 @@ int bt_br_set_a2dp_stream_duty(u8_t DutyValue)
     return bt_hci_cmd_send_sync( HCI_VS_BT_A2DP_DUTY_CYCLE_CMD_OPCODE, buf, NULL );
 }
 
+int bt_br_set_min_enc_key_size(u8_t KeySize)
+{
+    struct bt_hci_cp_set_min_enc_key_size set_param;
+	struct net_buf *buf;
+	int err;
+
+    if(KeySize < 1 || KeySize>16)
+        return -EINVAL ;
+    
+	memset(&set_param, 0, sizeof(set_param));
+
+	set_param.min_enc_key_size =  KeySize;
+
+	buf = bt_hci_cmd_create(BT_HCI_OP_SET_MIN_ENC_KEY_SIZE, sizeof(set_param));
+	if (!buf) {
+		return -ENOBUFS;
+	}
+
+	net_buf_add_mem(buf, &set_param, sizeof(set_param));
+
+	err = bt_hci_cmd_send_sync(BT_HCI_OP_SET_MIN_ENC_KEY_SIZE, buf, NULL);
+
+	if (err) {
+		return err;
+	}
+    
+	return 0;
+}
+
+int bt_br_set_tx_pwr(int8_t br_power, int8_t edr_power)
+{
+    struct hci_vsc_bt_tx_pwr_cmd set_param;
+	struct net_buf *buf;
+	int err;
+
+    if ( (u8_t)br_power == 0xff && (u8_t)edr_power ==  0xff)
+        return -EINVAL ;
+
+    if( (br_power < 0 || br_power > 10) && ((u8_t)br_power !=  0xff))
+        return -EINVAL ;
+    
+    if( (edr_power < 0 || edr_power > 8) && ((u8_t)edr_power !=  0xff))
+        return -EINVAL ;
+    
+	memset(&set_param, 0, sizeof(set_param));
+
+	set_param.br_power = br_power;
+    set_param.edr_power = edr_power;
+
+	buf = bt_hci_cmd_create(HCI_VS_BT_SET_TX_PWR, sizeof(set_param));
+	if (!buf) {
+		return -ENOBUFS;
+	}
+
+	net_buf_add_mem(buf, &set_param, sizeof(set_param));
+
+	err = bt_hci_cmd_send_sync(HCI_VS_BT_SET_TX_PWR, buf, NULL);
+
+	if (err) {
+		return err;
+	}
+    
+	return 0;
+}
+
+
 #endif /* CONFIG_BT_BREDR */
 
 #if defined(CONFIG_BT_ECC)
@@ -8247,6 +8516,66 @@ int bt_le_enh_rx_test(u8_t rx_ch, u8_t phy, u8_t mod_index)
 	return 0;
 }
 
+int bt_ble_rx_test_cmd(u8_t rx_ch)
+{
+	int err;
+	struct net_buf *buf;
+
+	struct bt_hci_cp_le_rx_test set_param;
+	if(rx_ch > 39)
+		return -EINVAL ;
+
+	memset(&set_param, 0, sizeof(set_param));
+
+	set_param.rx_ch = rx_ch;
+
+	buf = bt_hci_cmd_create(BT_HCI_OP_LE_RX_TEST, sizeof(set_param));
+	if (!buf) {
+		return -ENOBUFS;   
+	}
+
+	net_buf_add_mem(buf, &set_param, sizeof(set_param));
+
+	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_RX_TEST, buf, NULL);
+
+	if (err) {
+		return err;
+	}
+
+	return 0;
+}
+
+int bt_ble_tx_test_cmd(u8_t tx_ch,u8_t  test_data_len,u8_t  pkt_payload)
+{
+	int err;
+	struct net_buf *buf;
+
+	struct bt_hci_cp_le_tx_test set_param;
+	if(tx_ch > 39)
+		return -EINVAL;
+
+	memset(&set_param, 0, sizeof(set_param));
+
+	set_param.tx_ch         = tx_ch;
+	set_param.test_data_len = test_data_len;
+	set_param.pkt_payload   = pkt_payload;
+
+	buf = bt_hci_cmd_create(BT_HCI_OP_LE_TX_TEST, sizeof(set_param));
+	if (!buf) {
+		return -ENOBUFS;   
+	}
+
+	net_buf_add_mem(buf, &set_param, sizeof(set_param));
+
+	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_TX_TEST, buf, NULL);
+
+	if (err) {
+		return err;
+	}
+
+	return 0;
+}
+
 int bt_le_test_end(void)
 {
     struct bt_hci_rp_le_test_end *rp;
@@ -8330,5 +8659,15 @@ void bt_hci_reset_complete(struct net_buf *buf)
 void bt_register_host_assist_cb(struct blhast_cb *cb)
 {
     host_assist_cb = cb;
+}
+#endif
+
+#if defined(BFLB_BLE)
+bool ble_gap_event_ongoing(void)
+{
+    if(le_check_valid_conn() || le_check_valid_scan() || le_check_valid_adv())
+        return true;
+    else
+        return false;
 }
 #endif

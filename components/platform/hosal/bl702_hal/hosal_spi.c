@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2016-2023 Bouffalolab.
+ * Copyright (c) 2016-2025 Bouffalolab.
  *
  * This file is part of
  *     *** Bouffalolab Software Dev Kit ***
@@ -29,31 +29,21 @@
  */
 #include <string.h>
 #include <stdio.h>
-#include <device/vfs_spi.h>
-#include <vfs_err.h>
-#include <vfs_register.h>
-#include <aos/kernel.h>
 
-#include <bl_dma.h>
-#include <bl_gpio.h>
 #include <bl702_spi.h>
 #include <bl702_gpio.h>
 #include <bl702_glb.h>
 #include <bl702_dma.h>
 #include <bl702.h>
 #include <bl_irq.h>
-#include <bl_dma.h>
 #include <bl_gpio.h>
 #include <hosal_dma.h>
 #include <hosal_spi.h>
 
 #include <FreeRTOS.h>
-#include <task.h>
-#include <timers.h>
+#include <semphr.h>
 #include <event_groups.h>
 
-#include <libfdt.h>
-#include <utils_log.h>
 #include <blog.h>
 
 #define LLI_BUFF_SIZE       2048
@@ -72,7 +62,7 @@ typedef struct {
     uint32_t length;
     uint32_t tx_index;
     uint32_t rx_index;
-    EventGroupHandle_t spi_event_group;
+    SemaphoreHandle_t spi_semphr;  // much less latency then event group
 } spi_priv_t;
 
 typedef struct {
@@ -82,6 +72,7 @@ typedef struct {
 } spi_dma_priv_t;
 
 static void *hosal_spi_priv = NULL;
+static uint8_t hosal_spi_cs_init = 0;
 
 static void hosal_spi_basic_init(hosal_spi_dev_t *spi)
 {
@@ -295,9 +286,10 @@ static void hosal_spi_int_handler_tx(void *arg, uint32_t flag)
     BaseType_t xHigherPriorityTaskWoken = pdFALSE;
     spi_dma_priv_t *priv = (spi_dma_priv_t *)hosal_spi_priv;
 
-    xResult = xEventGroupSetBitsFromISR(priv->spi_event_group, EVT_GROUP_SPI_TX, &xHigherPriorityTaskWoken);
     if (priv->rx_dma_ch == -1) {
-        xEventGroupSetBitsFromISR(priv->spi_event_group, EVT_GROUP_SPI_RX, &xHigherPriorityTaskWoken);
+        xResult = xEventGroupSetBitsFromISR(priv->spi_event_group, EVT_GROUP_SPI_TR, &xHigherPriorityTaskWoken);
+    } else {
+        xResult = xEventGroupSetBitsFromISR(priv->spi_event_group, EVT_GROUP_SPI_TX, &xHigherPriorityTaskWoken);
     }
     if(xResult != pdFAIL) {
         portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
@@ -310,9 +302,10 @@ static void hosal_spi_int_handler_rx(void *arg, uint32_t flag)
     BaseType_t xHigherPriorityTaskWoken = pdFALSE;
     spi_dma_priv_t *priv = (spi_dma_priv_t *)hosal_spi_priv;
 
-    xResult = xEventGroupSetBitsFromISR(priv->spi_event_group, EVT_GROUP_SPI_RX, &xHigherPriorityTaskWoken);
     if (priv->tx_dma_ch == -1) {
-        xEventGroupSetBitsFromISR(priv->spi_event_group, EVT_GROUP_SPI_TX, &xHigherPriorityTaskWoken);
+        xResult = xEventGroupSetBitsFromISR(priv->spi_event_group, EVT_GROUP_SPI_TR, &xHigherPriorityTaskWoken);
+    } else {
+        xResult = xEventGroupSetBitsFromISR(priv->spi_event_group, EVT_GROUP_SPI_RX, &xHigherPriorityTaskWoken);
     }
     if(xResult != pdFAIL) {
         portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
@@ -348,8 +341,8 @@ static void spi_irq_process(hosal_spi_dev_t *spi)
         spi_priv->rx_index++;
         if (spi_priv->rx_index == spi_priv->length) {
             bl_irq_disable(SPI_IRQn);
-            xResult = xEventGroupSetBitsFromISR(spi_priv->spi_event_group, EVT_GROUP_SPI_TX, &xHigherPriorityTaskWoken);
-            xEventGroupSetBitsFromISR(spi_priv->spi_event_group, EVT_GROUP_SPI_RX, &xHigherPriorityTaskWoken);
+
+            xResult = xSemaphoreGiveFromISR(spi_priv->spi_semphr, &xHigherPriorityTaskWoken);
             if(xResult != pdFAIL) {
                 portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
             }
@@ -359,7 +352,6 @@ static void spi_irq_process(hosal_spi_dev_t *spi)
 
 static int hosal_spi_trans(hosal_spi_dev_t *spi, uint8_t *tx_data, uint8_t *rx_data, uint32_t length, uint32_t timeout)
 {
-    EventBits_t uxBits;
     spi_priv_t *spi_priv = (spi_priv_t *)hosal_spi_priv;
     SPI_ID_Type spi_id = SPI_ID_0; //spi->port;
 
@@ -383,10 +375,7 @@ static int hosal_spi_trans(hosal_spi_dev_t *spi, uint8_t *tx_data, uint8_t *rx_d
     bl_irq_register_with_ctx(SPI_IRQn, spi_irq_process, spi);
     bl_irq_enable(SPI_IRQn);
 
-    uxBits = xEventGroupWaitBits(spi_priv->spi_event_group, EVT_GROUP_SPI_TR, pdTRUE, pdTRUE, timeout);
-    xEventGroupClearBits(spi_priv->spi_event_group, EVT_GROUP_SPI_TR);
-
-    if ((uxBits & EVT_GROUP_SPI_TR) == EVT_GROUP_SPI_TR) {
+    if (xSemaphoreTake(spi_priv->spi_semphr, timeout)) {
         if (spi->cb) {
             spi->cb(spi->p_arg);
         }
@@ -429,10 +418,12 @@ int hosal_spi_init(hosal_spi_dev_t *spi)
             hosal_spi_priv = priv;
         } else {
             spi_priv_t *priv = malloc(sizeof(spi_priv_t));
-            priv->spi_event_group = xEventGroupCreate();
+            priv->spi_semphr = xSemaphoreCreateBinary();
             hosal_spi_priv = priv;
         }
     }
+
+    hosal_spi_cs_init = 0;
 
     hosal_spi_gpio_init(spi);
     hosal_spi_basic_init(spi);
@@ -441,7 +432,11 @@ int hosal_spi_init(hosal_spi_dev_t *spi)
 
 int hosal_spi_set_cs(uint8_t pin, uint8_t value)
 {
-    bl_gpio_enable_output(pin, 0, 0);
+    if (hosal_spi_cs_init == 0) {
+        bl_gpio_enable_output(pin, 0, 0);
+        hosal_spi_cs_init = 1;
+    }
+
     bl_gpio_output_set(pin, value);
     return 0;
 }
@@ -470,11 +465,13 @@ int hosal_spi_finalize(hosal_spi_dev_t *spi)
             free(priv);
         } else {
             spi_priv_t *priv = (spi_priv_t *)hosal_spi_priv;
-            vEventGroupDelete(priv->spi_event_group);
+            vSemaphoreDelete(priv->spi_semphr);
             free(priv);
         }
         hosal_spi_priv = NULL;
     }
+
+    hosal_spi_cs_init = 0;
 
     SPI_ID_Type spi_id = SPI_ID_0; //spi->port;
     SPI_DeInit(spi_id);

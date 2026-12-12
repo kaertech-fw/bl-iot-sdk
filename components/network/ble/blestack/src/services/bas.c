@@ -9,19 +9,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <sys/errno.h>
+#include <bt_errno.h>
 #include <stdbool.h>
 #include <zephyr/types.h>
 
 #include "bluetooth.h"
 #include "conn.h"
 #include "gatt.h"
-#include "uuid.h"
+#include "bt_uuid.h"
 #include "bas.h"
 
 #if !defined(BFLB_BLE)
 #define LOG_LEVEL CONFIG_BT_GATT_BAS_LOG_LEVEL
-#include <logging/log.h>
+#include <logging/bt_log.h>
 LOG_MODULE_REGISTER(bas);
 #endif
 
@@ -65,6 +65,12 @@ void bas_init(void)
 {	
     bt_gatt_service_register(&bas);
 }
+
+void bas_deinit(void)
+{
+    bt_gatt_service_unregister(&bas);
+}
+
 
 u8_t bt_gatt_bas_get_battery_level(void)
 {

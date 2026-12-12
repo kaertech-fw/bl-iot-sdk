@@ -69,7 +69,7 @@
   */
 #define I2S_CMD_CLEAR_TX_FIFO    (0x01)
 #define I2S_CMD_CLEAR_RX_FIFO    (0x02)
-#define I2S_CMD_RX_DEGLITCH      (0x03)
+#define I2S_CMD_SET_DEGLITCH_CNT (0x03)
 #define I2S_CMD_DATA_ENABLE      (0x04)
 #define I2S_CMD_CHANNEL_LR_MERGE (0x05)
 #define I2S_CMD_CHANNEL_LR_EXCHG (0x06)
@@ -88,6 +88,24 @@
 /**
   * @}
   */
+
+// clang-format off
+#define IS_I2S_ROLE(type)         (((type) == I2S_ROLE_MASTER) || \
+                                  ((type) == I2S_ROLE_SLAVE))
+
+#define IS_I2S_FORMAT_MODE(type)   (((type) == I2S_MODE_LEFT_JUSTIFIED) || \
+                                  ((type) == I2S_MODE_RIGHT_JUSTIFIED) || \
+                                  ((type) == I2S_MODE_DSP_SHORT_FRAME_SYNC) || \
+                                  ((type) == I2S_MODE_DSP_LONG_FRAME_SYNC))
+
+#define IS_I2S_CHANNEL_MODE(type)   ((type) <= I2S_CHANNEL_MODE_NUM_6)
+
+#define IS_I2S_SLOT_WIDTH(type)   (((type) == I2S_SLOT_WIDTH_8) || \
+                                  ((type) == I2S_SLOT_WIDTH_16) || \
+                                  ((type) == I2S_SLOT_WIDTH_24) || \
+                                  ((type) == I2S_SLOT_WIDTH_32))
+
+// clang-format on
 
 /**
  * @brief I2S configuration structure

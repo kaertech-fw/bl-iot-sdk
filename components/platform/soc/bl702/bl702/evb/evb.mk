@@ -42,7 +42,11 @@ else
 				LINKER_SCRIPTS := flash.ld
 			endif
 		else
-			LINKER_SCRIPTS := flash_rom.ld
+			ifeq ($(CONFIG_USE_PSRAM),1)
+				LINKER_SCRIPTS := psram_flash_rom.ld
+			else
+				LINKER_SCRIPTS := flash_rom.ld
+			endif
 		endif
 	endif
 endif
@@ -59,15 +63,6 @@ endif
 
 ifeq ($(CONFIG_DISABLE_PRINT),1)
 CPPFLAGS += -DDISABLE_PRINT
-endif
-
-ifeq ($(CONFIG_USB_CDC),1)
-CPPFLAGS += -DCFG_USB_CDC_ENABLE
-endif
-
-ifeq ($(CONFIG_ZIGBEE), 1)
-CFLAGS   += -DCFG_ZIGBEE_ENABLE
-CPPFLAGS += -DCFG_ZIGBEE_ENABLE
 endif
 
 ifeq ($(CONFIG_CPP_ENABLE), 1)

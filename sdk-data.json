@@ -1,6 +1,6 @@
 {
 	"sdk": {
-		"version": "release_bl_iot_sdk_1.6.40-1269-g12e5b0b0e",
+		"version": "release_bl_iot_sdk_1.6.40-2106-g501852ce2-dirty",
 		"phy_ver": "a0_final-74-g478a1d5",
 		"rf_ver": "0a5bc1d",
 		"defaults": {
@@ -85,7 +85,6 @@
 				"components/platform/soc/bl702l/bl702l_rom_a0/bl702l_rom_ext/include/rom_freertos/panic",
 				"components/platform/soc/bl702l/bl702l_rom_a0/bl702l_rom_ext/include/rom_freertos/portable/GCC/RISC-V",
 				"components/platform/soc/bl702l/bl702l_rom_a0/bl702l_rom_ext/include/rom_lmac154/include",
-				"components/platform/soc/bl702l/bl702l_rom_a0/bl702l_rom_ext/include/rom_thread_port",
 				"components/platform/soc/bl702l/bl702l_rom_a0/bl702l_rom_ext/include/rom_zb_simple"
 			],
 			"source_dir": "components/platform/soc/bl702l/bl702l",
@@ -101,10 +100,11 @@
 			],
 			"library_dirs": [
 				"components/platform/soc/bl702l/bl702l/evb/ld",
-				"components/platform/soc/bl702l/bl702l_rom_a0/bl702l_rom_ext/lib"
+				"components/platform/soc/bl702l/bl702l/evb/ld/A0",
+				"components/platform/soc/bl702l/bl702l_rom_a0/lib"
 			],
 			"link_libraries": [
-				"bl702l_rom_ext"
+				"bl702l_rom_a0"
 			],
 			"conditionals": {
 				"ifeq CONFIG_SYS_COMMON_MAIN_ENABLE 1": {
@@ -239,15 +239,19 @@
 			],
 			"include_dirs": [
 				"components/network/ble/btblecontroller/btble_inc",
+				"components/network/ble/btblecontroller/btblecontroller_port",
+				"components/network/ble/btble_pds/include",
 				"components/platform/soc/bl702l/bl702l_rf/api"
 			],
 			"source_dir": "components/network/ble/btblecontroller_702l_m1s1p",
 			"library_dirs": [
 				"components/platform/soc/bl702l/bl702l_rf/lib",
-				"components/network/ble/btblecontroller_702l_m1s1p/lib"
+				"components/network/ble/btblecontroller_702l_m1s1p/lib",
+				"components/network/ble/btble_pds/lib"
 			],
 			"link_libraries": [
 				"btblecontroller_702l_m1s1p",
+				"btble_pds",
 				"bl702l_rf"
 			]
 		},
@@ -258,14 +262,6 @@
 				"components/platform/soc/bl702l/bl702l_std/BSP_Common/il9341",
 				"components/platform/soc/bl702l/bl702l_std/BSP_Common/ili9881c",
 				"components/platform/soc/bl702l/bl702l_std/BSP_Common/image_sensor",
-				"components/platform/soc/bl702l/bl702l_std/BSP_Common/isp",
-				"components/platform/soc/bl702l/bl702l_std/BSP_Common/lcd",
-				"components/platform/soc/bl702l/bl702l_std/BSP_Common/lcd/disp_qspi",
-				"components/platform/soc/bl702l/bl702l_std/BSP_Common/lcd/i2c",
-				"components/platform/soc/bl702l/bl702l_std/BSP_Common/lcd/mipi_dbi",
-				"components/platform/soc/bl702l/bl702l_std/BSP_Common/lcd/mipi_dpi",
-				"components/platform/soc/bl702l/bl702l_std/BSP_Common/lcd/mipi_dsi",
-				"components/platform/soc/bl702l/bl702l_std/BSP_Common/lcd/spi",
 				"components/platform/soc/bl702l/bl702l_std/BSP_Common/lvgl",
 				"components/platform/soc/bl702l/bl702l_std/BSP_Common/platform",
 				"components/platform/soc/bl702l/bl702l_std/BSP_Common/psram",
@@ -274,6 +270,7 @@
 				"components/platform/soc/bl702l/bl702l_std/BSP_Common/touch",
 				"components/platform/soc/bl702l/bl702l_std/BSP_Common/usb",
 				"components/platform/soc/bl702l/bl702l_std/BSP_Common/wm8978",
+				"components/platform/soc/bl702l/bl702l_std/BSP_Driver",
 				"components/platform/soc/bl702l/bl702l_std/BSP_Driver/hal_drv/default_config",
 				"components/platform/soc/bl702l/bl702l_std/BSP_Driver/hal_drv/inc",
 				"components/platform/soc/bl702l/bl702l_std/BSP_Driver/regs",
@@ -289,7 +286,6 @@
 				"components/platform/soc/bl702l/bl702l_std/MCU_Common/partition",
 				"components/platform/soc/bl702l/bl702l_std/MCU_Common/pid",
 				"components/platform/soc/bl702l/bl702l_std/MCU_Common/ring_buffer",
-				"components/platform/soc/bl702l/bl702l_std/MCU_Common/scaling_down",
 				"components/platform/soc/bl702l/bl702l_std/MCU_Common/soft_crc",
 				"components/platform/soc/bl702l/bl702l_std/MCU_Common/timestamp",
 				"components/platform/soc/bl702l/bl702l_std/cipher_suite/inc"
@@ -350,6 +346,7 @@
 				"+<bl702l_hal/bl_ir.c>",
 				"+<bl702l_hal/bl_irq.c>",
 				"+<bl702l_hal/bl_kys.c>",
+				"+<bl702l_hal/bl_os_port.c>",
 				"+<bl702l_hal/bl_pwm.c>",
 				"+<bl702l_hal/bl_rtc.c>",
 				"+<bl702l_hal/bl_sec.c>",
@@ -363,8 +360,6 @@
 				"+<bl702l_hal/hal_boot2.c>",
 				"+<bl702l_hal/hal_button.c>",
 				"+<bl702l_hal/hal_gpio.c>",
-				"+<bl702l_hal/hal_hbn.c>",
-				"+<bl702l_hal/hal_hwtimer.c>",
 				"+<bl702l_hal/hal_sys.c>",
 				"+<bl702l_hal/hal_tcal.c>",
 				"+<bl702l_hal/hosal_adc.c>",
@@ -396,6 +391,7 @@
 				"CFG_BLE_ENABLE",
 				"BFLB_BLE",
 				"CFG_BLE",
+				"CFG_IOT_SDK",
 				["CFG_CON", 1],
 				["CFG_BLE_TX_BUFF_DATA", 2],
 				"CFG_BLE_STACK_DBG_PRINT",
@@ -520,7 +516,7 @@
 				},
 				"ifeq CONFIG_BT_SPP_SERVER 1": {
 					"source_filter": [	
-						"+<src/services/spp.c>"
+						"+<src/services/ble_spp.c>"
 					]
 				},
 				"ifeq CONFIG_CLI_DISABLE 1": {
@@ -536,7 +532,6 @@
 				"ifeq CONFIG_BT_STACK_CLI 1": {
 					"source_filter": [	
 						"+<src/cli_cmds/ble_cli_cmds.c>",
-						"+<src/cli_cmds/bredr_cli_cmds.c>",
 						"+<src/cli_cmds/pts_cli_cmds.c>"
 					]
 				},
@@ -887,15 +882,9 @@
 		"bl702_std": {
 			"include_dirs": [
 				"components/platform/soc/bl702/bl702_std/BSP_Board",
-				"components/platform/soc/bl702/bl702_std/BSP_Board/bl702_boot2",
-				"components/platform/soc/bl702/bl702_std/BSP_Board/bl702_debugger",
-				"components/platform/soc/bl702/bl702_std/BSP_Board/bl702_evb",
-				"components/platform/soc/bl702/bl702_std/BSP_Board/bl706_avb",
-				"components/platform/soc/bl702/bl702_std/BSP_Board/bl706_emac",
-				"components/platform/soc/bl702/bl702_std/BSP_Board/bl706_hwc",
 				"components/platform/soc/bl702/bl702_std/BSP_Board/bl706_iot",
-				"components/platform/soc/bl702/bl702_std/BSP_Board/bl706_lp",
 				"components/platform/soc/bl702/bl702_std/BSP_Common/platform",
+				"components/platform/soc/bl702/bl702_std/BSP_Driver",
 				"components/platform/soc/bl702/bl702_std/BSP_Driver/hal_drv/default_config",
 				"components/platform/soc/bl702/bl702_std/BSP_Driver/hal_drv/inc",
 				"components/platform/soc/bl702/bl702_std/BSP_Driver/regs",
@@ -1021,8 +1010,6 @@
 				"+<bl702_hal/hal_boot2.c>",
 				"+<bl702_hal/hal_button.c>",
 				"+<bl702_hal/hal_gpio.c>",
-				"+<bl702_hal/hal_hbn.c>",
-				"+<bl702_hal/hal_hwtimer.c>",
 				"+<bl702_hal/hal_sys.c>",
 				"+<bl702_hal/hal_tcal.c>",
 				"+<bl702_hal/hosal_adc.c>",

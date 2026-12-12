@@ -90,10 +90,6 @@ at the top of this file. */
 .global freertos_risc_v_trap_handler
 .global pxPortInitialiseStack
 .global vEnvironmentCall
-#if defined(CFG_USE_PSRAM)
-.global update_sp
-.global resotre_sp
-#endif /* CFG_USE_PSRAM */
 .extern pxCurrentTCB
 .extern ulPortTrapHandler
 .extern vTaskSwitchContext
@@ -103,11 +99,8 @@ at the top of this file. */
 .extern pTrapNetCounter
 .extern uxTimerIncrementsForOneTick /* size_t type so 32-bit on 32-bit core and 64-bits on 64-bit core. */
 .extern xISRStackTop
-#if defined(CFG_USE_PSRAM)
-.extern __psram_taskstack_spn_top
-.extern psram_taskstack_spo
-#endif /* CFG_USE_PSRAM */
 .extern exception_entry
+.extern check_trap
 
 /*-----------------------------------------------------------*/
 
@@ -148,28 +141,10 @@ freertos_risc_v_trap_handler:
 	store_x t0, 29 * portWORD_SIZE( sp )
 
 #if 1
-	csrr t0, mcause
-	srli t1, t0, __riscv_xlen - 1		/* 1 - interrupt, 0 - exception */
-	bne t1, x0, exception_not_nested
-
-	csrr t0, mepc
-	la t1, exception_not_nested
-	bltu t0, t1, exception_not_nested
-	la t1, is_exception
-	bgeu t0, t1, exception_not_nested
-
-exception_nested:
-	j exception_nested
-
-exception_not_nested:
-#endif
-
-#if 1
-	li t0, 0x0FFFFFFF
-	and t1, sp, t0
-	li t0, 0x02010000
-invalid_sp:
-	bltu t1, t0, invalid_sp				/* Assert if ($sp & 0x0FFFFFFF) < 0x02010000 */
+	la a0, is_exception
+	mv a1, sp
+	call check_trap						/* Check whether exception is nested and whether sp is invalid. */
+	lw a0, 7 * portWORD_SIZE( sp )
 #endif
 
 	portasmSAVE_ADDITIONAL_REGISTERS	/* Defined in freertos_risc_v_chip_specific_extensions.h to save any registers unique to the RISC-V implementation. */
@@ -487,71 +462,3 @@ vEnvironmentCall:
 	ret
 	.endfunc
 /*-----------------------------------------------------------*/
-#if defined(CFG_USE_PSRAM)
-.align 8
-.func
-update_sp:
-	addi sp, sp, -12                /* backup t0/t1/t2 in task stack */
-	sw t0, 0(sp)
-	sw t1, 4(sp)
-	sw t2, 8(sp)
-
-	mv t2, sp                       /* record sp vale of task stack in t2 */
-
-	la t0, psram_taskstack_spo
-	load_x sp, __psram_taskstack_spn_top            /* switch to temperay stack */
-
-	addi t2, t2, 12                 /* mark end of task stack in t2 without t0/t1/t2 backup */
-	addi t1, t2, 32                 /* copy 8x4 to temporay stack */
-	store_x t1, 0(t0)               /* backup (sp - 8) in psram_taskstack_spo */
-
-update_sp_loop:                     /* copy 8x4 from task stack to temporay stack */
-	beq t1, t2, update_sp_loop_end
-	addi sp, sp, -4
-	addi t1, t1, -4
-	load_x t0, 0(t1)
-	store_x t0, 0(sp)
-	j update_sp_loop
-
-update_sp_loop_end:                 /* recover t0/t1/t2 from task stack */
-    addi t2, t2, -12
-	load_x t0, 0(t2)
-	load_x t1, 4(t2)
-	load_x t2, 8(t2)
-	ret
-	.endfunc
-
-/*-----------------------------------------------------------*/
-.align 8
-.func
-resotre_sp:
-	addi sp, sp, -12                /* backup t0/t1/t2 in temporay stack */
-	sw t0, 0(sp)
-	sw t1, 4(sp)
-	sw t2, 8(sp)
-
-	mv t2, sp                       /* record sp vale of temporay stack in t2 */
-
-	la t0, psram_taskstack_spo
-	load_x sp, 0(t0)                /* switch to task stack */
-
-	addi t2, t2, 12                 /* mark end of temporay stack in t2 without t0/t1/t2 backup */
-	load_x t1, __psram_taskstack_spn_top            /* mark top of temporay stack in t1 */
-
-restore_sp_loop:                    /* copy contents in to temporay stack to task stack */
-	beq t1, t2, restore_sp_loop_end
-	addi sp, sp, -4
-	addi t1, t1, -4
-	load_x t0, 0(t1)
-	store_x t0, 0(sp)
-	j update_sp_loop
-
-restore_sp_loop_end:                /* recover t0/t1/t2 from task stack */
-    addi t2, t2, -12
-	load_x t0, 0(t2)
-	load_x t1, 4(t2)
-	load_x t2, 8(t2)
-	ret
-	.endfunc
-/*-----------------------------------------------------------*/
-#endif /* CFG_USE_PSRAM */

@@ -14,7 +14,7 @@
 // limitations under the License.
 
 #include <string.h>
-#include <errno.h>
+#include <bt_errno.h>
 
 #include "btc_ble_mesh_generic_model.h"
 #include "btc_ble_mesh_prov.h"
@@ -535,7 +535,7 @@ static void generic_status(struct bt_mesh_model *model,
 
     node = bt_mesh_is_client_recv_publish_msg(model, ctx, buf, true);
     if (!node) {
-        BT_DBG("Unexpected generic status message 0x%x", ctx->recv_op);
+        BT_DBG("Unexpected generic status message 0x%lx", ctx->recv_op);
     } else {
         switch (node->opcode) {
         case BLE_MESH_MODEL_OP_GEN_ONOFF_GET:
@@ -1177,7 +1177,7 @@ static int generic_client_init(struct bt_mesh_model *model)
         return -EINVAL;
     }
 
-#if defined(CONFIG_AUTO_PTS)
+#if defined(CONFIG_BT_MESH_PTS) || defined(CONFIG_AUTO_PTS)
     if (model->pub) {
         model->pub->update = btc_ble_mesh_model_publish_update;
     }
